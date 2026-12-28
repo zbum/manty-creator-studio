@@ -106,6 +106,9 @@ MANTYBLUR_E2E_VIDEO=~/Movies/clip.MOV MANTYBLUR_E2E_FRAME=300 swift test --filte
 
 ## Changelog
 
+### 2026-12-28 — feature/app-icon
+- **앱 아이콘**: MantyCue와 같은 어두운 라운드 타일 위에 모자이크 처리된 얼굴, 노란 추적 브래킷, 빨간 점. `app/scripts/make-icon.sh`로 `app/Resources/AppIcon.icns` 재생성, `build_app.sh`가 번들에 포함(`CFBundleIconFile`).
+
 ### 2026-12-28 — feature/phase1-sam2-poc
 - **Phase 1 엔진 (Python, SAM 2.1 on MPS)**: 청크 단위 양방향 추적(참조 프레임 조건부, 경계 신뢰도 필터), fp16 autocast, 모자이크/블러/타원/사각형 효과(YUV 직접 처리, 빈틈 메우기), 오디오·색 태그·타임코드·GoPro 텔레메트리 유지 렌더, 회전 영상 처리. 측정 결과는 `docs/phase1-report.md`.
 - **엔진 서버**: stdin/stdout JSON-lines (`open`/`preview`/`track`/`review`/`set_range`/`render`/`export_matte`/`overlay`/`faces`/`status`…), 진행률·취소, 원자적 파일 쓰기, 네트워크 없음.
