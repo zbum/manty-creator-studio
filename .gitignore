@@ -1,0 +1,25 @@
+# Python engine
+engine/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Media, models and caches never go into git (privacy + size)
+*.mp4
+*.mov
+*.MP4
+*.MOV
+*.pt
+engine/work/
+engine/out/
+
+# OMC runtime state
+.omc/
+
+# macOS / Xcode
+.DS_Store
+DerivedData/
+xcuserdata/
+*.xcuserstate
+app/.build/
+app/build/
