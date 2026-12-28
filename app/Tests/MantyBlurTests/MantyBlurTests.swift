@@ -1,0 +1,263 @@
+import Foundation
+import XCTest
+
+@testable import MantyBlur
+
+final class ProtocolTests: XCTestCase {
+    func testJSONValueRoundTripAndAccessors() throws {
+        let line = #"{"id":3,"event":"result","ok":true,"score":null,"r":[[0,4],[9,9]],"faces":[{"box":[0.1,0.2,0.3,0.4]}]}"#
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))
+        XCTAssertEqual(v["id"]?.int, 3)
+        XCTAssertEqual(v["ok"]?.bool, true)
+        XCTAssertEqual(v["score"], .null)
+        XCTAssertNil(v["score"]?.double)
+        XCTAssertEqual(v["r"]?.ranges, [0...4, 9...9])
+        XCTAssertEqual(v["faces"]?.array?.first?["box"]?.array?.compactMap(\.double), [0.1, 0.2, 0.3, 0.4])
+        let again = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(v))
+        XCTAssertEqual(again, v)
+    }
+
+    func testLineSplitterHandlesPartialChunksAndCarriageReturns() {
+        let s = LineSplitter(splitOnCR: true)
+        XCTAssertEqual(s.feed(Data("ab".utf8)), [])
+        XCTAssertEqual(s.feed(Data("c\nprog 1\rprog 2\r".utf8)), ["abc", "prog 1", "prog 2"])
+        let j = LineSplitter(splitOnCR: false)
+        XCTAssertEqual(j.feed(Data("{\"a\":\"x\ry\"}\n".utf8)), ["{\"a\":\"x\ry\"}"])
+    }
+
+    func testFacePromptGrowsBoxAndAddsChinAndForeheadPoints() {
+        let face = CGRect(x: 0.4, y: 0.2, width: 0.1, height: 0.2)
+        let (box, pts) = FacePrompt.make(from: face)
+        XCTAssertEqual(box.minX, 0.375, accuracy: 1e-9)
+        XCTAssertEqual(box.width, 0.15, accuracy: 1e-9)
+        XCTAssertEqual(box.minY, 0.15, accuracy: 1e-9)
+        XCTAssertEqual(pts.count, 2)
+        XCTAssertTrue(pts.allSatisfy { face.insetBy(dx: -1e-9, dy: -1e-9).contains($0) })
+        // clamped at the frame edge
+        let edge = FacePrompt.make(from: CGRect(x: 0, y: 0, width: 0.2, height: 0.2)).box
+        XCTAssertEqual(edge.minX, 0)
+        XCTAssertEqual(edge.minY, 0)
+    }
+
+    func testObjectSegmentLookup() throws {
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(
+            #"{"obj":2,"present_ranges":[[0,99],[200,299]],"lost_ranges":[[100,199]],"unanalysed_ranges":[[300,399]]}"#.utf8))
+        let o = TrackedObject(v)
+        XCTAssertEqual(o.segment(containing: 150)?.range, 100...199)
+        XCTAssertEqual(o.segment(containing: 350)?.range, 300...399)
+        XCTAssertEqual(o.presentFrames, 200)
+        XCTAssertEqual(o.unanalysedFrames, 100)
+        XCTAssertEqual(o.presentFrames(in: 50...249), 100)
+        XCTAssertEqual(o.presentFrames(in: 120...180), 0, "no present range overlaps")
+        XCTAssertEqual(o.presentFrames(in: 300...399), 0)
+        XCTAssertNil(o.error)
+    }
+
+    /// A correction must not re-track frames outside the stretch being fixed (re-tracking good
+    /// frames with a weaker prompt can turn them into "lost", i.e. unblurred).
+    func testCorrectionRangeStaysInsideTheSegment() throws {
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(
+            #"{"obj":1,"present_ranges":[[0,99],[200,299]],"lost_ranges":[[100,199]],"unanalysed_ranges":[[300,399]]}"#.utf8))
+        let o = TrackedObject(v)
+        XCTAssertEqual(o.correctionRange(at: 150, numFrames: 400), 100...199)  // lost: just that stretch
+        XCTAssertEqual(o.correctionRange(at: 250, numFrames: 400), 250...299)  // wrong person from here on
+        XCTAssertEqual(o.correctionRange(at: 320, numFrames: 400), 300...399)  // never analysed
+        XCTAssertEqual(o.correctionRange(at: 10, numFrames: 400), 10...99)
+    }
+
+    /// Only segments holding a prompt frame (or reviewed) are trusted; a correction inside an
+    /// unreviewed segment re-analyses that whole segment.
+    func testSuspectSegmentsAreParsedAndDriveCorrection() throws {
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+            {"obj":1,"present_ranges":[[0,299]],"lost_ranges":[],"unanalysed_ranges":[],
+             "segments":[{"range":[0,99],"reason":"start","status":"anchor"},
+                         {"range":[100,199],"reason":"jump","status":"suspect"},
+                         {"range":[200,299],"reason":"reacquire","status":"reviewed"},
+                         {"range":[5,1],"reason":"jump","status":"suspect"},
+                         {"range":[300,310],"status":"bogus"}]}
+            """#.utf8))
+        let o = TrackedObject(v)
+        XCTAssertEqual(o.segments.map(\.range), [0...99, 100...199, 200...299], "malformed segments are dropped")
+        XCTAssertEqual(o.suspects.map(\.range), [100...199])
+        XCTAssertEqual(o.suspect(containing: 150)?.reasonText, "마스크가 갑자기 바뀜")
+        XCTAssertNil(o.suspect(containing: 250))
+        XCTAssertEqual(o.correctionRange(at: 150, numFrames: 300), 100...199)
+        XCTAssertEqual(o.correctionRange(at: 50, numFrames: 300), 50...299)
+    }
+
+    func testWorkRangeAndInRangeFieldsAreParsed() throws {
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+            {"video":"/v.mp4","work":"/w","frames_dir":"/w/frames","num_frames":100,"analysis_w":160,"analysis_h":90,
+             "display_w":320,"display_h":180,"fps":30,"work_range":[10,49],
+             "objects":[{"obj":1,"present_ranges":[[0,99]],"lost_ranges":[[60,69]],"unanalysed_ranges":[],
+                         "lost_in_range":[],"unanalysed_in_range":[],
+                         "segments":[{"range":[0,59],"reason":"start","status":"anchor","active":true},
+                                     {"range":[70,99],"reason":"reacquire","status":"suspect","active":false}]}]}
+            """#.utf8))
+        let p = try ProjectInfo(v)
+        XCTAssertEqual(p.workRange, 10...49)
+        XCTAssertTrue(p.hasWorkRange)
+        let o = try XCTUnwrap(TrackedObject.list(v["objects"]).first)
+        XCTAssertTrue(o.suspects.isEmpty, "a suspect segment outside the work range needs no review")
+        XCTAssertEqual(o.lost, [60...69])
+        XCTAssertTrue(o.lostInRange.isEmpty)
+
+        var full = v.object!
+        full["work_range"] = nil
+        XCTAssertFalse(try ProjectInfo(.object(full)).hasWorkRange, "no work range = the whole clip")
+    }
+
+    func testObjectErrorIsCarried() throws {
+        let v = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"obj":3,"error":"broken"}"#.utf8))
+        XCTAssertEqual(TrackedObject(v).error, "broken")
+    }
+
+    /// "Track" is allowed only for the exact prompt whose preview showed the person.
+    func testDraftConfirmRequiresFreshPreview() {
+        var d = PromptDraft(obj: 1, isNew: true, frame: 10, rangeLo: 0, rangeHi: 99)
+        d.box = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2)
+        XCTAssertFalse(d.canConfirm)
+        d.previewPresent = true
+        d.previewKey = d.key
+        XCTAssertTrue(d.canConfirm)
+        d.negatives.append(CGPoint(x: 0.15, y: 0.15))  // edited after the preview
+        XCTAssertFalse(d.canConfirm)
+        d.previewKey = d.key
+        d.previewPresent = false  // new preview found nobody
+        XCTAssertFalse(d.canConfirm)
+        d.previewPresent = true
+        d.previewKey = d.key
+        XCTAssertTrue(d.canConfirm)
+        d.model = "large"  // previewed with another model
+        XCTAssertFalse(d.canConfirm)
+        d.clearPreview()
+        XCTAssertNil(d.previewKey)
+    }
+}
+
+/// Swift client ↔ real Python engine (no SAM model needed: open/status/faces/overlay/errors).
+@MainActor
+final class EngineIntegrationTests: XCTestCase {
+    func testClientTalksToRealEngine() async throws {
+        let engineDir = try XCTUnwrap(EngineClient.findEngineDir(searchingUpFrom: [URL(fileURLWithPath: #filePath)]), "engine/.venv not found above the test bundle")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mb-swift-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let clip = tmp.appendingPathComponent("clip.mov")
+        let ff = Process()
+        ff.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ff.arguments = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", clip.path]
+        try ff.run(); ff.waitUntilExit()
+        XCTAssertEqual(ff.terminationStatus, 0)
+
+        let client = EngineClient()
+        let ready = try await client.start(engineDir: engineDir)
+        XCTAssertEqual(ready["protocol"]?.int, 1)
+
+        do {
+            _ = try await client.call("status")
+            XCTFail("status without an open video must fail")
+        } catch let e as EngineError {
+            XCTAssertTrue(e.message.contains("no video open"), e.message)
+        }
+
+        var progressEvents = 0
+        let r = try await client.call("open", ["video": .string(clip.path), "projects_root": .string(tmp.appendingPathComponent("projects").path)],
+                                      progress: { _ in progressEvents += 1 })
+        let project = try ProjectInfo(r)
+        XCTAssertEqual(project.numFrames, 30)
+        XCTAssertEqual(project.fps, 30, accuracy: 0.01)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: project.frameURL(29).path))
+        XCTAssertTrue(project.work.path.hasPrefix(tmp.path))
+
+        let faces = try await client.call("faces", ["frame": 0])
+        XCTAssertEqual(faces["faces"]?.array?.count, 0)
+        let ov = try await client.call("overlay", ["frame": 3])
+        XCTAssertEqual(ov["mask_png"], .null)
+
+        do {
+            _ = try await client.call("render", ["out": .string(tmp.appendingPathComponent("o.mov").path)])
+            XCTFail("render without objects must fail")
+        } catch let e as EngineError {
+            XCTAssertTrue(e.message.contains("no tracked objects"), e.message)
+        }
+
+        // closing stdin shuts the engine down cleanly
+        let exited = expectation(description: "engine exited")
+        client.onExit = { code in XCTAssertEqual(code, 0); exited.fulfill() }
+        client.stop()
+        await fulfillment(of: [exited], timeout: 20)
+    }
+}
+
+final class JobProgressTests: XCTestCase {
+    @MainActor
+    func testRateAndEtaFromProgressSamples() {
+        var job = AppModel.Job(label: "t", fraction: nil, requestID: nil, cancellable: true)
+        job.update(EngineProgress(stage: "track", done: 0, total: 1000))
+        XCTAssertNil(job.rate)
+        XCTAssertNil(job.etaSeconds)
+        // pretend the first sample was 10 s ago
+        job.firstSample = (Date().addingTimeInterval(-10), 0)
+        job.update(EngineProgress(stage: "track", done: 100, total: 1000))
+        XCTAssertEqual(job.rate ?? 0, 10, accuracy: 0.2)
+        XCTAssertEqual(job.etaSeconds ?? 0, 90, accuracy: 2)
+        XCTAssertEqual(job.fraction ?? 0, 0.1, accuracy: 1e-9)
+    }
+
+    func testFormatDuration() {
+        XCTAssertEqual(formatDuration(42), "42초")
+        XCTAssertEqual(formatDuration(125), "2분 5초")
+        XCTAssertEqual(formatDuration(3725), "1시간 2분")
+    }
+}
+
+@MainActor
+final class OutputConfirmationTests: XCTestCase {
+    private func json(_ s: String) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: Data(s.utf8)) }
+
+    /// Each risk is asked about in turn and accepted as the exact list shown; a changed state
+    /// (e.g. after the work range moved) is asked about again instead of riding on the old "yes".
+    func testRisksAreAskedOneByOneAndAcceptedAsExactLists() throws {
+        let model = AppModel()
+        model.project = try ProjectInfo(json(#"""
+            {"video":"/v.mp4","work":"/w","frames_dir":"/w/f","num_frames":100,"analysis_w":160,"analysis_h":90,
+             "display_w":320,"display_h":180,"fps":30,"work_range":[0,99]}
+            """#))
+        model.objects = TrackedObject.list(try json(#"""
+            [{"obj":1,"present_ranges":[[0,49]],"lost_ranges":[[50,59]],"unanalysed_ranges":[[60,99]],
+              "lost_in_range":[[50,59]],"unanalysed_in_range":[[60,99]],
+              "segments":[{"range":[0,19],"reason":"start","status":"anchor","active":true},
+                          {"range":[20,49],"reason":"jump","status":"suspect","active":true}]}]
+            """#))
+        let out = URL(fileURLWithPath: "/tmp/never.mov")
+
+        model.render(to: out)
+        let c1 = try XCTUnwrap(model.renderConfirmation)
+        XCTAssertEqual(c1.accepted, AppModel.Acceptance(suspects: [[1, 20, 49]]))
+        model.renderConfirmation = nil
+
+        model.render(to: out, accepted: c1.accepted)
+        let c2 = try XCTUnwrap(model.renderConfirmation)
+        XCTAssertEqual(c2.accepted, AppModel.Acceptance(suspects: [[1, 20, 49]], unanalysed: [[1, 60, 99]]))
+        model.renderConfirmation = nil
+
+        model.render(to: out, accepted: c2.accepted)
+        let c3 = try XCTUnwrap(model.renderConfirmation)
+        XCTAssertEqual(c3.accepted.lost, [[1, 50, 59]])
+        XCTAssertTrue(c3.message.contains("10프레임"), c3.message)
+        model.renderConfirmation = nil
+
+        // the state changes before the last "yes" is used: the new lost stretch is asked about
+        model.objects[0].lostInRange = [50...64]
+        model.render(to: out, accepted: c3.accepted)
+        XCTAssertEqual(model.renderConfirmation?.accepted.lost, [[1, 50, 64]])
+        model.renderConfirmation = nil
+
+        // a matte to .mp4 is refused before any question
+        model.render(to: URL(fileURLWithPath: "/tmp/m.mp4"), kind: .matte)
+        XCTAssertNil(model.renderConfirmation)
+        XCTAssertNotNil(model.alertMessage)
+    }
+}

@@ -1,0 +1,679 @@
+import AppKit
+import AVFoundation
+import Foundation
+
+@MainActor
+final class AppModel: ObservableObject {
+    enum EngineState: Equatable { case starting, ready(device: String), failed(String) }
+    enum Mode: String, CaseIterable, Identifiable { case edit = "선택·검토", result = "결과 재생"; var id: String { rawValue } }
+
+    struct Job: Equatable {
+        var label: String
+        var fraction: Double?
+        var requestID: Int?
+        var cancellable: Bool
+        var done = 0
+        var total = 0
+        var unit = "프레임"
+        /// First progress sample (time, done): the rate is measured from here, so model loading
+        /// and the first chunk's frame loading do not distort it.
+        var firstSample: (Date, Int)?
+        var rate: Double?  // units per second
+
+        static func == (a: Job, b: Job) -> Bool {
+            a.label == b.label && a.fraction == b.fraction && a.requestID == b.requestID && a.done == b.done
+                && a.total == b.total && a.rate == b.rate && a.cancellable == b.cancellable
+        }
+
+        mutating func update(_ p: EngineProgress) {
+            fraction = p.fraction
+            done = p.done
+            total = p.total
+            let now = Date()
+            if let (t0, d0) = firstSample {
+                let dt = now.timeIntervalSince(t0)
+                if dt > 2, p.done > d0 { rate = Double(p.done - d0) / dt }
+            } else {
+                firstSample = (now, p.done)
+            }
+        }
+
+        var etaSeconds: Double? {
+            guard let rate, rate > 0, total > done else { return nil }
+            return Double(total - done) / rate
+        }
+    }
+
+    /// The risks the user explicitly accepted for one output, each as the exact [obj, a, b] list
+    /// they were shown (nil = not asked). The engine compares each list with the current state and
+    /// refuses if it differs, so a "yes" can never cover frames the user did not see.
+    struct Acceptance: Equatable {
+        var suspects: [[Int]]?
+        var unanalysed: [[Int]]?
+        var lost: [[Int]]?
+    }
+
+    /// An output that needs an explicit "yes" first (frames with no or wrong effect would be published).
+    struct RenderConfirmation: Identifiable {
+        let id = UUID()
+        let title: String
+        let message: String
+        let out: URL
+        var kind: OutputKind = .video
+        /// What "그래도 진행" accepts (the earlier answers plus this dialog's list).
+        var accepted: Acceptance
+    }
+
+    private static func triples(_ objects: [TrackedObject], _ ranges: (TrackedObject) -> [ClosedRange<Int>]) -> [[Int]] {
+        objects.flatMap { o in ranges(o).map { [o.id, $0.lowerBound, $0.upperBound] } }.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
+    var currentSuspects: [[Int]] { Self.triples(objects) { $0.suspects.map(\.range) } }
+    var currentUnanalysed: [[Int]] { Self.triples(objects) { $0.unanalysedInRange } }
+    var currentLost: [[Int]] { Self.triples(objects) { $0.lostInRange } }
+
+    /// The next question to ask before `kind` can be written, or nil if everything is accepted.
+    private func nextConfirmation(out: URL, kind: OutputKind, accepted: Acceptance) -> RenderConfirmation? {
+        func detail(_ list: [[Int]], frames: Bool) -> String {
+            Dictionary(grouping: list, by: { $0[0] }).sorted { $0.key < $1.key }.map { oid, rs in
+                "인물 \(oid): \(rs.count)구간" + (frames ? " \(rs.reduce(0) { $0 + $1[2] - $1[1] + 1 })프레임" : "")
+            }.joined(separator: ", ")
+        }
+        let scope = project?.hasWorkRange == true ? "사용 구간 안에 " : ""
+        let s = currentSuspects, u = currentUnanalysed, l = currentLost
+        var a = accepted
+        if !s.isEmpty && accepted.suspects != s {
+            a.suspects = s
+            return RenderConfirmation(
+                title: "확인하지 않은 구간이 있습니다",
+                message: "\(scope)\(detail(s, frames: false)). 추적이 다른 사람이나 옷 등으로 옮겨갔을 수 있는 구간입니다(타임라인 노란색). "
+                    + "그대로 진행하면 선택한 사람 대신 다른 사람이 가려지고, 선택한 사람은 노출될 수 있습니다.",
+                out: out, kind: kind, accepted: a)
+        }
+        if !u.isEmpty && accepted.unanalysed != u {
+            a.unanalysed = u
+            return RenderConfirmation(
+                title: "추적하지 않은 구간이 있습니다",
+                message: "\(scope)\(detail(u, frames: true)). 이 프레임들은 분석하지 않아 인물이 보여도 가려지지 않습니다(타임라인 빗금).",
+                out: out, kind: kind, accepted: a)
+        }
+        if !l.isEmpty && accepted.lost != l {
+            a.lost = l
+            return RenderConfirmation(
+                title: "인물을 못 찾은 구간이 있습니다",
+                message: "\(scope)\(detail(l, frames: true)). 이 구간에서 인물이 화면에 보이면 가려지지 않습니다. 타임라인의 회색 구간을 확인했나요?",
+                out: out, kind: kind, accepted: a)
+        }
+        return nil
+    }
+
+    // engine
+    @Published var engineState: EngineState = .starting
+    @Published var log: [String] = []
+    private var engine = EngineClient()
+
+    // project
+    @Published var project: ProjectInfo?
+    @Published var objects: [TrackedObject] = []
+    @Published var model = "small" {
+        didSet {
+            // the shown preview was made with the old model: recompute it with the new one
+            guard model != oldValue, draft != nil else { return }
+            draft!.model = model
+            promptChanged()
+        }
+    }
+
+    // viewer
+    @Published var mode: Mode = .edit
+    @Published private(set) var frame = 0
+    @Published var frameImage: NSImage?
+    @Published var overlayImage: NSImage?
+    @Published var overlayWarning: String?
+    @Published var showFaces = true
+    @Published var faces: [DetectedFace] = []
+    @Published var isPlaying = false
+    private var playTask: Task<Void, Never>?
+    private var overlayInFlight = false
+    private var overlayWanted: Int?
+    private var facesInFlight = false
+    private var facesWanted: Int?
+
+    // selection
+    @Published var draft: PromptDraft?
+    private var previewInFlight = false
+    private var previewAgain = false
+
+    // jobs & output
+    @Published var job: Job?
+    @Published var effect = EffectOptions()
+    @Published var lastOutput: URL?
+    @Published var resultPlayer: AVPlayer?
+    @Published var showingOriginal = false
+    @Published var alertMessage: String?
+    @Published var infoMessage: String?
+    @Published var lastMatte: URL?
+    @Published var renderConfirmation: RenderConfirmation?
+    private var openWhenReady: URL?
+
+    var busy: Bool { job != nil }
+    var engineReady: Bool { if case .ready = engineState { return true }; return false }
+
+    // MARK: engine
+
+    func startEngine() {
+        if case .ready = engineState { return }
+        engineState = .starting
+        engine = EngineClient()
+        engine.onLog = { [weak self] line in self?.appendLog(line) }
+        engine.onExit = { [weak self] code in
+            guard let self else { return }
+            self.engineState = .failed("엔진이 종료되었습니다 (code \(code)). 로그를 확인한 뒤 다시 시작하세요.")
+            self.job = nil
+            self.previewInFlight = false
+            self.overlayInFlight = false
+            self.facesInFlight = false
+        }
+        guard let dir = EngineClient.findEngineDir() else {
+            engineState = .failed("engine/.venv 를 찾을 수 없습니다. app/scripts/build_app.sh 로 빌드하거나 MANTYBLUR_ENGINE_DIR 을 지정하세요.")
+            return
+        }
+        let client = engine
+        Task {
+            do {
+                let ready = try await client.start(engineDir: dir)
+                engineState = .ready(device: ready["device"]?.string ?? "?")
+                appendLog("engine ready: \(dir.path) device=\(ready["device"]?.string ?? "?")")
+                if let url = openWhenReady ?? project?.video {
+                    openWhenReady = nil
+                    openVideo(url)  // after a restart this re-attaches the project (frames are cached)
+                }
+            } catch {
+                engineState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func stopEngine() { engine.stop() }
+
+    /// Open now if the engine is ready, otherwise as soon as it is.
+    func requestOpen(_ url: URL) {
+        if engineReady { openVideo(url) } else { openWhenReady = url }
+    }
+
+    private func appendLog(_ line: String) {
+        log.append(line)
+        if log.count > 400 { log.removeFirst(log.count - 400) }
+    }
+
+    // MARK: jobs
+
+    /// Mark a job as running *synchronously*, so no second click can slip in before the Task runs.
+    private func beginJob(_ label: String, cancellable: Bool = true) -> Bool {
+        guard job == nil, engineReady else { return false }
+        job = Job(label: label, fraction: nil, requestID: nil, cancellable: cancellable)
+        return true
+    }
+
+    /// Run the current job's engine request. Returns nil on cancel/error (already reported).
+    private func runJob(_ cmd: String, _ params: [String: JSONValue]) async -> JSONValue? {
+        let label = job?.label ?? cmd
+        defer { job = nil }
+        do {
+            return try await engine.call(cmd, params,
+                                         started: { [weak self] id in self?.job?.requestID = id },
+                                         progress: { [weak self] p in self?.job?.update(p) })
+        } catch is EngineCancelled {
+            appendLog("\(label): 취소됨")
+        } catch {
+            alertMessage = "\(label) 실패: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    func cancelJob() {
+        if let j = job, j.cancellable, let id = j.requestID { engine.cancel(id) }
+    }
+
+    // MARK: project
+
+    func openVideo(_ url: URL) {
+        stopPlaying()
+        guard beginJob("분석 프레임 준비") else { return }
+        Task {
+            guard let r = await runJob("open", ["video": .string(url.path)]) else { return }
+            do {
+                let p = try ProjectInfo(r)
+                let same = p.video == project?.video
+                project = p
+                objects = TrackedObject.list(r["objects"])
+                draft = nil
+                if !same {
+                    resultPlayer = nil
+                    lastOutput = nil
+                    mode = .edit
+                }
+                setFrame(same ? frame : 0)
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshObjects() async {
+        guard let r = try? await engine.call("status") else { return }
+        objects = TrackedObject.list(r["objects"])
+        if let wr = ProjectInfo.range(r["work_range"]) { project?.workRange = wr }
+    }
+
+    // MARK: frames
+
+    func setFrame(_ t: Int) {
+        guard let project else { return }
+        let t = min(max(t, 0), project.numFrames - 1)
+        frame = t
+        frameImage = NSImage(contentsOf: project.frameURL(t))
+        // never show another frame's masks on a paused frame; while playing, the previous
+        // frame's overlay stays until this one's arrives (otherwise it would never be visible)
+        if !isPlaying { overlayImage = nil }
+        requestOverlay(t)
+        faces = []
+        if showFaces && !isPlaying { requestFaces(t) }
+        if var d = draft, d.frame != t {
+            // a prompt belongs to one frame; moving away starts the selection over on the new frame
+            d.frame = t
+            d.clearPrompt()
+            if !(d.rangeEdited && (d.rangeLo...d.rangeHi).contains(t)) {
+                let r = draftRange(obj: d.obj, isNew: d.isNew, at: t)
+                d.rangeLo = r.lowerBound; d.rangeHi = r.upperBound
+                d.rangeEdited = false
+            }
+            draft = d
+        }
+    }
+
+    func step(_ delta: Int) { setFrame(frame + delta) }
+
+    private func requestOverlay(_ t: Int) {
+        overlayWanted = t
+        guard !overlayInFlight, project != nil, engineReady else { return }
+        overlayInFlight = true
+        overlayWanted = nil
+        var colors: [String: JSONValue] = [:]
+        for o in objects { colors[String(o.id)] = ObjectPalette.json(o.id) }
+        Task {
+            defer {
+                overlayInFlight = false
+                if let next = overlayWanted { requestOverlay(next) }
+            }
+            let r: JSONValue
+            do { r = try await engine.call("overlay", ["frame": .num(t), "colors": .object(colors)]) } catch {
+                if t == frame { overlayWarning = "마스크 표시 실패: \(error.localizedDescription)" }
+                return
+            }
+            guard t == frame || isPlaying else { return }
+            overlayImage = r["mask_png"]?.string.flatMap { Data(base64Encoded: $0) }.flatMap(NSImage.init(data:))
+            let failed = (r["failed"]?.array ?? []).compactMap(\.int)
+            overlayWarning = failed.isEmpty ? nil : "인물 \(failed.map(String.init).joined(separator: ", ")) 마스크를 읽지 못했습니다 (표시가 불완전함)"
+        }
+    }
+
+    func requestFaces(_ t: Int) {
+        facesWanted = t
+        guard !facesInFlight, project != nil, engineReady else { return }
+        facesInFlight = true
+        facesWanted = nil
+        Task {
+            defer {
+                facesInFlight = false
+                if let next = facesWanted { requestFaces(next) }
+            }
+            guard let r = try? await engine.call("faces", ["frame": .num(t)]) else { return }
+            guard t == frame else { return }
+            faces = (r["faces"]?.array ?? []).enumerated().compactMap { i, f in
+                guard let b = f["box"]?.array?.compactMap(\.double), b.count == 4 else { return nil }
+                return DetectedFace(id: i, box: CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]),
+                                    confidence: f["confidence"]?.double ?? 0)
+            }
+        }
+    }
+
+    // MARK: playback (analysis frames, edit mode)
+
+    func togglePlay() { isPlaying ? stopPlaying() : startPlaying() }
+
+    func startPlaying() {
+        guard let project, !isPlaying else { return }
+        isPlaying = true
+        faces = []
+        let fps = min(project.fps, 30)
+        let stride = max(1, Int((project.fps / fps).rounded()))
+        playTask = Task { [weak self] in
+            while let self, self.isPlaying, !Task.isCancelled {
+                if self.frame + stride >= project.numFrames { self.stopPlaying(); break }
+                self.setFrame(self.frame + stride)
+                try? await Task.sleep(nanoseconds: UInt64(1_000_000_000 / fps))
+            }
+        }
+    }
+
+    func stopPlaying() {
+        let was = isPlaying
+        isPlaying = false
+        playTask?.cancel()
+        playTask = nil
+        if was, project != nil {
+            overlayImage = nil  // paused: show only this frame's own masks
+            requestOverlay(frame)
+            if showFaces { requestFaces(frame) }
+        }
+    }
+
+    // MARK: selection
+
+    func beginNewObject() {
+        guard let project, !busy else { return }
+        stopPlaying()
+        let next = (objects.map(\.id).max() ?? 0) + 1
+        let r = project.workRange
+        draft = PromptDraft(obj: next, isNew: true, frame: frame, rangeLo: r.lowerBound, rangeHi: r.upperBound)
+        draft!.model = model
+    }
+
+    func beginCorrection(_ obj: Int) {
+        guard project != nil, !busy, objects.contains(where: { $0.id == obj }) else { return }
+        stopPlaying()
+        let r = draftRange(obj: obj, isNew: false, at: frame)
+        draft = PromptDraft(obj: obj, isNew: false, frame: frame, rangeLo: r.lowerBound, rangeHi: r.upperBound)
+        draft!.model = model
+    }
+
+    func cancelDraft() { draft = nil }
+
+    func setDraftBox(_ r: CGRect) {
+        guard draft != nil else { return }
+        draft!.box = r.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        promptChanged()
+    }
+
+    func addDraftPoint(_ p: CGPoint, negative: Bool) {
+        guard draft != nil else { return }
+        if negative { draft!.negatives.append(p) } else { draft!.points.append(p) }
+        promptChanged()
+    }
+
+    func applyFace(_ f: DetectedFace) {
+        guard draft != nil else { return }
+        let (box, pts) = FacePrompt.make(from: f.box)
+        draft!.box = box
+        draft!.points = pts
+        draft!.negatives = []
+        promptChanged()
+    }
+
+    func clearDraftPrompt() {
+        draft?.clearPrompt()
+    }
+
+    /// Any prompt edit invalidates the shown preview at once, so "track" cannot start from a
+    /// prompt whose mask the user has not seen.
+    private func promptChanged() {
+        draft?.clearPreview()
+        requestPreview()
+    }
+
+    private func requestPreview() {
+        guard let d = draft, d.hasPrompt, engineReady else { return }
+        if previewInFlight { previewAgain = true; return }
+        previewInFlight = true
+        let key = d.key
+        var params: [String: JSONValue] = [
+            "frame": .num(d.frame), "model": .string(d.model), "color": ObjectPalette.json(d.obj),
+            "points": .array(d.points.map(JSONValue.point)), "neg": .array(d.negatives.map(JSONValue.point)),
+        ]
+        if let b = d.box { params["box"] = [.num(b.minX), .num(b.minY), .num(b.maxX), .num(b.maxY)] }
+        Task {
+            defer {
+                previewInFlight = false
+                if previewAgain { previewAgain = false; requestPreview() }
+            }
+            do {
+                let r = try await engine.call("preview", params)
+                guard var cur = draft, cur.obj == d.obj, cur.key == key else { return }  // stale reply
+                cur.preview = r["mask_png"]?.string.flatMap { Data(base64Encoded: $0) }.flatMap(NSImage.init(data:))
+                cur.previewScore = r["score"]?.double
+                cur.previewPresent = r["present"]?.bool ?? false
+                cur.previewArea = r["area"]?.double ?? 0
+                cur.previewError = nil
+                cur.previewKey = key
+                draft = cur
+            } catch {
+                guard draft?.key == key else { return }
+                draft?.clearPreview()
+                draft?.previewError = error.localizedDescription
+            }
+        }
+    }
+
+    func confirmDraft() {
+        guard let d = draft, d.canConfirm, d.rangeLo <= d.frame, d.frame <= d.rangeHi else { return }
+        let label = d.isNew ? "인물 \(d.obj) 추적" : "인물 \(d.obj) 보정 (\(d.rangeLo)–\(d.rangeHi))"
+        guard beginJob(label) else { return }
+        var params: [String: JSONValue] = [
+            "obj": .num(d.obj), "frame": .num(d.frame), "model": .string(d.model),
+            "points": .array(d.points.map(JSONValue.point)), "neg": .array(d.negatives.map(JSONValue.point)),
+            "range": [.num(d.rangeLo), .num(d.rangeHi)],
+        ]
+        if let b = d.box { params["box"] = [.num(b.minX), .num(b.minY), .num(b.maxX), .num(b.maxY)] }
+        let range = d.rangeLo...d.rangeHi
+        let before = objects.first { $0.id == d.obj }?.presentFrames(in: range)
+        draft = nil
+        Task {
+            if let r = await runJob("track", params) {
+                objects = TrackedObject.list(r["objects"])
+                appendLog("\(label): \(r["frames_tracked"]?.int ?? 0)프레임, \(r["fps"]?.double ?? 0) fps")
+                if let before, let after = objects.first(where: { $0.id == d.obj })?.presentFrames(in: range), after < before {
+                    alertMessage = "보정 후 \(range.lowerBound)–\(range.upperBound) 구간에서 인물을 찾은 프레임이 \(before) → \(after)개로 줄었습니다. "
+                        + "줄어든 프레임은 효과가 적용되지 않으니 '못 찾음' 구간을 확인하세요."
+                }
+            } else {
+                await refreshObjects()  // a cancelled track keeps what it finished
+            }
+            requestOverlay(frame)
+        }
+    }
+
+    enum ReviewVerdict: String { case ok, exclude }
+
+    /// The user's verdict on a suspect segment: it is the selected person (`ok`) or someone else
+    /// (`exclude`: those frames become "lost" and get no effect).
+    func review(_ obj: Int, _ range: ClosedRange<Int>, _ verdict: ReviewVerdict) {
+        let label = verdict == .ok ? "인물 \(obj) \(range.lowerBound)–\(range.upperBound) 확인" : "인물 \(obj) \(range.lowerBound)–\(range.upperBound) 제외"
+        guard beginJob(label, cancellable: false) else { return }
+        Task {
+            if let r = await runJob("review", ["obj": .num(obj), "range": [.num(range.lowerBound), .num(range.upperBound)],
+                                               "verdict": .string(verdict.rawValue)]) {
+                objects = TrackedObject.list(r["objects"])
+                appendLog(label)
+            } else {
+                await refreshObjects()  // a failed exclude may have changed masks already
+            }
+            requestOverlay(frame)
+        }
+    }
+
+    /// Jump to the next unreviewed segment (any person) after the current frame, wrapping around.
+    func gotoNextSuspect() {
+        let starts = objects.flatMap(\.suspects).map(\.range.lowerBound).sorted()
+        guard let next = starts.first(where: { $0 > frame }) ?? starts.first else { return }
+        setFrame(next)
+    }
+
+    func deleteObject(_ obj: Int) {
+        guard beginJob("인물 \(obj) 삭제", cancellable: false) else { return }
+        Task {
+            if let r = await runJob("delete_object", ["obj": .num(obj)]) {
+                objects = TrackedObject.list(r["objects"])
+            }
+            requestOverlay(frame)
+        }
+    }
+
+    // MARK: output (render / matte)
+
+    enum OutputKind {
+        case video, matte
+        var noun: String { self == .video ? "렌더" : "매트 내보내기" }
+    }
+
+    func suggestedOutputURL(_ kind: OutputKind = .video) -> URL? {
+        guard let project else { return nil }
+        let stem = project.video.deletingPathExtension().lastPathComponent
+        return project.video.deletingLastPathComponent()
+            .appendingPathComponent(kind == .video ? "\(stem)_mantyblur.mov" : "\(stem)_matte.mov")
+    }
+
+    /// Render (`.video`) or export the matte (`.matte`) of every person. Risks inside the work
+    /// range (unreviewed segments, untracked frames, lost frames) need the user's explicit "yes"
+    /// first; the engine re-checks each accepted list and the work range itself.
+    func render(to out: URL, kind: OutputKind = .video, accepted: Acceptance = Acceptance(), retried: Bool = false) {
+        guard let project, !busy else { return }
+        stopPlaying()
+        if out.standardizedFileURL.resolvingSymlinksInPath() == project.video.standardizedFileURL.resolvingSymlinksInPath() {
+            alertMessage = "출력 파일이 원본 영상과 같습니다. 다른 이름으로 저장하세요."
+            return
+        }
+        if kind == .matte && out.pathExtension.lowercased() != "mov" {
+            alertMessage = "매트는 .mov(ProRes)로만 저장합니다."
+            return
+        }
+        if let broken = objects.first(where: { $0.error != nil }) {
+            alertMessage = "인물 \(broken.id): \(broken.error!) \(kind.noun) 전에 삭제하거나 다시 추적하세요."
+            return
+        }
+        if let ask = nextConfirmation(out: out, kind: kind, accepted: accepted) {
+            renderConfirmation = ask
+            return
+        }
+        guard beginJob(kind == .video ? "렌더링" : "매트 내보내기") else { return }
+        let e = effect
+        func list(_ l: [[Int]]?) -> JSONValue { .array((l ?? []).map { .array($0.map { .num($0) }) }) }
+        let wr = project.workRange
+        let params: [String: JSONValue] = [
+            "out": .string(out.path), "effect": .string(e.effect), "region": .string(e.region),
+            "block_px": .num(Int(e.blockPx)), "blur_sigma_px": .num(e.blurSigma), "expand": .num(e.expand),
+            "feather_px": .num(Int(e.featherPx)), "codec": .string(e.codec),
+            "work_range": [.num(wr.lowerBound), .num(wr.upperBound)],
+            "accept_suspect": list(accepted.suspects), "accept_unanalysed": list(accepted.unanalysed),
+            "accept_lost": list(accepted.lost),
+        ]
+        let outside = project.hasWorkRange ? " (사용 구간 \(wr.lowerBound)–\(wr.upperBound) 밖은 효과 없음)" : ""
+        Task {
+            do {
+                let r = try await engine.call(kind == .video ? "render" : "export_matte", params,
+                                              started: { [weak self] id in self?.job?.requestID = id },
+                                              progress: { [weak self] p in self?.job?.update(p) })
+                job = nil
+                appendLog("\(kind.noun) 완료: \(r["frames"]?.int ?? 0)프레임, \(r["fps"]?.double ?? 0) fps → \(out.path)\(outside)")
+                if let fb = r["box_fallback_frames"]?.object, !fb.isEmpty {
+                    let detail = fb.map { "인물 \($0.key): \($0.value.int ?? 0)프레임" }.joined(separator: ", ")
+                    alertMessage = "마스크가 없어 추적 박스로 대신 가린 프레임이 있습니다 (\(detail)). 엔진이 추적 중 비정상 종료된 흔적일 수 있으니 해당 인물을 보정하세요."
+                }
+                if kind == .video {
+                    lastOutput = out
+                    showResult()
+                } else {
+                    lastMatte = out
+                    infoMessage = "매트를 저장했습니다: \(out.lastPathComponent)\(outside)\n\n"
+                        + "원본과 같은 길이·해상도·타임코드의 흑백 ProRes 영상입니다(흰색 = 가릴 곳). "
+                        + "다빈치에서 원본 클립에 매트로 붙인 뒤, 그 매트를 키로 쓰는 노드에 모자이크/블러를 거세요."
+                }
+            } catch is EngineCancelled {
+                job = nil
+                appendLog("\(kind.noun) 취소됨 (부분 파일은 삭제됨)")
+            } catch let err as EngineError where ["suspect", "unanalysed", "lost", "range_changed"].contains(err.code ?? "") {
+                job = nil
+                // Our view of the project was stale: refresh, then ask about whatever changed.
+                await refreshObjects()
+                if retried {
+                    alertMessage = "\(kind.noun)할 수 없습니다: \(err.message)"
+                } else {
+                    render(to: out, kind: kind, accepted: accepted, retried: true)
+                }
+            } catch {
+                job = nil
+                alertMessage = "\(kind.noun) 실패: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func revealLastMatte() {
+        if let m = lastMatte { NSWorkspace.shared.activateFileViewerSelecting([m]) }
+    }
+
+    // MARK: work range ("사용 구간")
+
+    /// In after the current Out (or Out before In) resets the other bound to the clip end
+    /// (start), as editors do, instead of collapsing the range to one frame.
+    func setWorkStart() {
+        guard let p = project else { return }
+        setWorkRange(frame...(frame <= p.workRange.upperBound ? p.workRange.upperBound : p.numFrames - 1))
+    }
+
+    func setWorkEnd() {
+        guard let p = project else { return }
+        setWorkRange((frame >= p.workRange.lowerBound ? p.workRange.lowerBound : 0)...frame)
+    }
+    func clearWorkRange() { setWorkRange(nil) }
+
+    private func setWorkRange(_ r: ClosedRange<Int>?) {
+        guard project != nil, draft == nil, beginJob("사용 구간 설정", cancellable: false) else { return }
+        let param: JSONValue = r.map { [.num($0.lowerBound), .num($0.upperBound)] } ?? .null
+        Task {
+            if let res = await runJob("set_range", ["range": param]), let wr = ProjectInfo.range(res["work_range"]) {
+                project?.workRange = wr
+                objects = TrackedObject.list(res["objects"])
+            }
+        }
+    }
+
+    /// Default tracking range for a draft on frame `t`: the work range for a new person; for a
+    /// correction, the stretch being fixed (kept inside the work range when it overlaps it).
+    func draftRange(obj: Int, isNew: Bool, at t: Int) -> ClosedRange<Int> {
+        guard let project else { return t...t }
+        let work = project.workRange
+        if isNew { return work }
+        let r = objects.first { $0.id == obj }?.correctionRange(at: t, numFrames: project.numFrames) ?? t...t
+        return r.overlaps(work) && work.contains(t) ? r.clamped(to: work) : r
+    }
+
+    // MARK: result review
+
+    func showResult() {
+        guard let out = lastOutput else { return }
+        showingOriginal = false
+        resultPlayer = AVPlayer(url: out)
+        mode = .result
+    }
+
+    /// Swap between rendered output and the original at the same playback time.
+    func toggleOriginal() {
+        guard let player = resultPlayer, let out = lastOutput, let project else { return }
+        let t = player.currentTime()
+        let wasPlaying = player.rate != 0
+        showingOriginal.toggle()
+        player.replaceCurrentItem(with: AVPlayerItem(url: showingOriginal ? project.video : out))
+        player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+        if wasPlaying { player.play() }
+    }
+
+    /// Jump from the result player to the same frame in the editor (to correct it).
+    /// Uses the average frame rate: exact for constant-rate clips, approximate for VFR ones.
+    func editAtPlayerTime() {
+        guard let player = resultPlayer, let project else { return }
+        player.pause()
+        let t = Int((player.currentTime().seconds * project.fps).rounded())
+        mode = .edit
+        setFrame(t)
+    }
+}

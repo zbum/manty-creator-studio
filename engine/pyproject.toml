@@ -1,0 +1,35 @@
+[project]
+name = "mantyblur-engine"
+version = "0.1.0"
+description = "MantyBlur AI analysis engine (SAM 2.1 video tracking + mosaic rendering)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.5.1",
+    "torchvision>=0.20.1",
+    "numpy>=2.0",  # np.bitwise_count (mask continuity)
+    "opencv-python-headless>=4.10",
+    "sam-2 @ git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4",
+    "psutil>=6.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mantyblur-poc = "mantyblur_engine.poc.cli:main"
+mantyblur-engine = "mantyblur_engine.server.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mantyblur_engine"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.uv]
+# SAM2 builds an optional CUDA extension; skip it on macOS.
+[tool.uv.extra-build-variables]
+sam-2 = { SAM2_BUILD_CUDA = "0" }
