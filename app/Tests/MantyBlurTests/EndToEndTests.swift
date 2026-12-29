@@ -240,10 +240,91 @@ final class EndToEndTests: XCTestCase {
         try await waitUntil(1800, "matte finished") { !model.busy }
         XCTAssertNil(model.alertMessage)
         XCTAssertNotNil(model.infoMessage)
-        XCTAssertEqual(model.lastMatte, out)
+        XCTAssertEqual(model.revealTargets, [out])
         XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
         try await snapshot("3_matte_done")
         model.stopEngine()
+    }
+
+    /// Audio stems on the real clip with the real BandIt model: export, the overwrite question,
+    /// then files that line up with the source (same sample count, timecode-stamped).
+    func testAudioStemExport() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let videoPath = env["MANTYBLUR_E2E_VIDEO"], let projects = env["MANTYBLUR_E2E_REVIEW_PROJECTS"] else {
+            throw XCTSkip("set MANTYBLUR_E2E_VIDEO and MANTYBLUR_E2E_REVIEW_PROJECTS (optional MANTYBLUR_E2E_RANGE=lo-hi)")
+        }
+        outDir = URL(fileURLWithPath: env["MANTYBLUR_E2E_OUT"] ?? NSTemporaryDirectory()).appendingPathComponent("mantyblur-e2e-audio")
+        try? FileManager.default.removeItem(at: outDir)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let engineDir = try XCTUnwrap(EngineClient.findEngineDir(searchingUpFrom: [URL(fileURLWithPath: #filePath)]))
+        setenv("MANTYBLUR_ENGINE_DIR", engineDir.path, 1)
+        setenv("MANTYBLUR_PROJECTS_DIR", projects, 1)
+
+        let model = AppModel()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900), styleMask: [.titled, .resizable],
+                          backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: ContentView().environmentObject(model))
+        model.startEngine()
+        try await waitUntil(60, "engine ready") { if case .ready = model.engineState { return true }; return false }
+        model.openVideo(URL(fileURLWithPath: videoPath))
+        try await waitUntil(600, "video opened") { model.project != nil && !model.busy }
+        if let rangeText = env["MANTYBLUR_E2E_RANGE"] {
+            let parts = rangeText.split(separator: "-").compactMap { Int($0) }
+            model.setFrame(parts[0]); model.setWorkStart()
+            try await waitUntil(30, "start set") { !model.busy }
+            model.setFrame(parts[1]); model.setWorkEnd()
+            try await waitUntil(30, "end set") { !model.busy }
+        } else if model.project!.hasWorkRange {
+            model.clearWorkRange()
+            try await waitUntil(30, "range cleared") { !model.busy }
+        }
+
+        model.exportAudio(to: outDir)
+        try await waitUntil(5, "audio started") { model.busy }
+        try await snapshot("1_audio_running")
+        try await waitUntil(1800, "audio finished") { !model.busy }
+        XCTAssertNil(model.alertMessage)
+        let message = try XCTUnwrap(model.infoMessage)
+        XCTAssertTrue(message.contains("타임코드"), message)
+        let urls = model.audioStemURLs(in: outDir)
+        // the engine reports resolved paths (/tmp -> /private/tmp)
+        XCTAssertEqual(model.revealTargets.map { $0.resolvingSymlinksInPath() }, urls.map { $0.resolvingSymlinksInPath() })
+        model.infoMessage = nil
+        try await snapshot("2_audio_done")
+
+        // a second export into the same folder asks first, and replaces only after "yes"
+        model.exportAudio(to: outDir)
+        try await waitUntil(30, "overwrite question") { model.audioOverwrite != nil && !model.busy }
+        XCTAssertEqual(model.audioOverwrite, outDir)
+        model.audioOverwrite = nil
+
+        let source = try probeAudio(URL(fileURLWithPath: videoPath))
+        for url in urls {
+            let wav = try probeAudio(url)
+            XCTAssertEqual(wav["duration_ts"], source["duration_ts"], url.lastPathComponent)
+            XCTAssertEqual(wav["sample_rate"], source["sample_rate"])
+            XCTAssertNotNil(wav["time_reference"], "BWF timecode missing in \(url.lastPathComponent)")
+        }
+        model.stopEngine()
+    }
+
+    /// sample_rate / duration_ts of the first audio stream and the BWF time_reference, via ffprobe.
+    private func probeAudio(_ url: URL) throws -> [String: String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+        p.arguments = ["-v", "error", "-select_streams", "a:0", "-show_entries",
+                       "stream=sample_rate,duration_ts:format_tags=time_reference", "-of", "default=nw=1", url.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        var out: [String: String] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let kv = line.split(separator: "=", maxSplits: 1).map(String.init)
+            if kv.count == 2 { out[kv[0].replacingOccurrences(of: "TAG:", with: "")] = kv[1] }
+        }
+        return out
     }
 
     private func waitUntil(_ seconds: Double, _ what: String, _ cond: () -> Bool) async throws {

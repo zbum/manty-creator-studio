@@ -38,6 +38,12 @@ final class AppModel: ObservableObject {
             }
         }
 
+        /// Processing speed: frames per second, or "× realtime" for jobs counted in seconds of media.
+        var rateText: String? {
+            guard let rate else { return nil }
+            return unit == "초" ? String(format: "실시간의 %.1f배", rate) : String(format: "%.1f fps", rate)
+        }
+
         var etaSeconds: Double? {
             guard let rate, rate > 0, total > done else { return nil }
             return Double(total - done) / rate
@@ -109,7 +115,10 @@ final class AppModel: ObservableObject {
 
     // engine
     @Published var engineState: EngineState = .starting
-    @Published var log: [String] = []
+    struct LogLine: Identifiable { let id: Int; let text: String }
+    /// Last 400 lines; ids only grow, so the panel can follow new lines after old ones drop off.
+    @Published var log: [LogLine] = []
+    private var logSeq = 0
     private var engine = EngineClient()
 
     // project
@@ -152,7 +161,10 @@ final class AppModel: ObservableObject {
     @Published var showingOriginal = false
     @Published var alertMessage: String?
     @Published var infoMessage: String?
-    @Published var lastMatte: URL?
+    /// Files the "Finder에서 보기" button of the completion alert selects (matte, audio stems).
+    @Published var revealTargets: [URL] = []
+    /// Folder whose audio stem files already exist: the user is asked before they are replaced.
+    @Published var audioOverwrite: URL?
     @Published var renderConfirmation: RenderConfirmation?
     private var openWhenReady: URL?
 
@@ -166,8 +178,9 @@ final class AppModel: ObservableObject {
         engineState = .starting
         engine = EngineClient()
         engine.onLog = { [weak self] line in self?.appendLog(line) }
-        engine.onExit = { [weak self] code in
+        engine.onExit = { [weak self] code, signaled in
             guard let self else { return }
+            self.appendLog("엔진 종료 (\(signaled ? "signal" : "code") \(code))\(signaled && code == 6 ? " — SIGABRT, 크래시 리포트: ~/Library/Logs/DiagnosticReports/python3*.ips" : "")")
             self.engineState = .failed("엔진이 종료되었습니다 (code \(code)). 로그를 확인한 뒤 다시 시작하세요.")
             self.job = nil
             self.previewInFlight = false
@@ -175,7 +188,7 @@ final class AppModel: ObservableObject {
             self.facesInFlight = false
         }
         guard let dir = EngineClient.findEngineDir() else {
-            engineState = .failed("engine/.venv 를 찾을 수 없습니다. app/scripts/build_app.sh 로 빌드하거나 MANTYBLUR_ENGINE_DIR 을 지정하세요.")
+            engineState = .failed("엔진을 찾을 수 없습니다. make package 로 빌드하거나 MANTYBLUR_ENGINE_DIR 을 지정하세요.")
             return
         }
         let client = engine
@@ -201,8 +214,13 @@ final class AppModel: ObservableObject {
         if engineReady { openVideo(url) } else { openWhenReady = url }
     }
 
-    private func appendLog(_ line: String) {
-        log.append(line)
+    private static let logTime: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+
+    func appendLog(_ line: String) {
+        logSeq += 1
+        log.append(LogLine(id: logSeq, text: "\(Self.logTime.string(from: Date())) \(line)"))
         if log.count > 400 { log.removeFirst(log.count - 400) }
     }
 
@@ -212,6 +230,7 @@ final class AppModel: ObservableObject {
     private func beginJob(_ label: String, cancellable: Bool = true) -> Bool {
         guard job == nil, engineReady else { return false }
         job = Job(label: label, fraction: nil, requestID: nil, cancellable: cancellable)
+        appendLog("\(label) 시작")
         return true
     }
 
@@ -226,6 +245,7 @@ final class AppModel: ObservableObject {
         } catch is EngineCancelled {
             appendLog("\(label): 취소됨")
         } catch {
+            appendLog("\(label) 실패: \(error.localizedDescription)")
             alertMessage = "\(label) 실패: \(error.localizedDescription)"
         }
         return nil
@@ -450,6 +470,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard draft?.key == key else { return }
                 draft?.clearPreview()
+                appendLog("미리보기 오류: \(error.localizedDescription)")
                 draft?.previewError = error.localizedDescription
             }
         }
@@ -583,7 +604,7 @@ final class AppModel: ObservableObject {
                     lastOutput = out
                     showResult()
                 } else {
-                    lastMatte = out
+                    revealTargets = [out]
                     infoMessage = "매트를 저장했습니다: \(out.lastPathComponent)\(outside)\n\n"
                         + "원본과 같은 길이·해상도·타임코드의 흑백 ProRes 영상입니다(흰색 = 가릴 곳). "
                         + "다빈치에서 원본 클립에 매트로 붙인 뒤, 그 매트를 키로 쓰는 노드에 모자이크/블러를 거세요."
@@ -602,13 +623,84 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 job = nil
+                appendLog("\(kind.noun) 실패: \(error.localizedDescription)")
                 alertMessage = "\(kind.noun) 실패: \(error.localizedDescription)"
             }
         }
     }
 
-    func revealLastMatte() {
-        if let m = lastMatte { NSWorkspace.shared.activateFileViewerSelecting([m]) }
+    func revealOutputs() {
+        if !revealTargets.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(revealTargets) }
+    }
+
+    // MARK: audio stems (music removal / dialogue)
+
+    static let audioStems = ["speech", "effects", "music"]
+    static let audioStemNames = ["speech": "음성", "effects": "현장음", "music": "음악"]
+
+    /// File name stem of the WAVs (`<stem>_speech.wav`...): the source's name, so stems of
+    /// different clips never collide in an editor's media pool.
+    func audioStemURLs(in dir: URL) -> [URL] {
+        guard let project else { return [] }
+        let base = project.video.deletingPathExtension().lastPathComponent
+        return Self.audioStems.map { dir.appendingPathComponent("\(base)_\($0).wav") }
+    }
+
+    static func audioParams(dir: URL, video: URL, workRange: ClosedRange<Int>, overwrite: Bool) -> [String: JSONValue] {
+        ["out_dir": .string(dir.path), "base": .string(video.deletingPathExtension().lastPathComponent),
+         "work_range": [.num(workRange.lowerBound), .num(workRange.upperBound)], "overwrite": .bool(overwrite)]
+    }
+
+    /// Split the clip's sound into speech / ambience / music WAVs in `dir` (engine `export_audio`).
+    /// Needs no tracked person. Existing files are replaced only after the user says so.
+    func exportAudio(to dir: URL, overwrite: Bool = false, retried: Bool = false) {
+        guard let project, !busy, draft == nil else { return }
+        stopPlaying()
+        guard beginJob("오디오 분리") else { return }
+        job?.unit = "초"
+        let wr = project.workRange
+        let params = Self.audioParams(dir: dir, video: project.video, workRange: wr, overwrite: overwrite)
+        Task {
+            do {
+                let r = try await engine.call("export_audio", params,
+                                              started: { [weak self] id in self?.job?.requestID = id },
+                                              progress: { [weak self] p in self?.job?.update(p) })
+                job = nil
+                let urls = Self.audioStems.compactMap { r["paths"]?[$0]?.string }.map { URL(fileURLWithPath: $0) }
+                revealTargets = urls
+                let levels = Self.audioStems.compactMap { s in
+                    r["level_db"]?[s]?.double.map { "\(Self.audioStemNames[s]!) \(String(format: "%.0f", $0)) dB" }
+                }.joined(separator: " · ")
+                let sep = r["separated"]?.array?.compactMap(\.double) ?? []
+                let scope = project.hasWorkRange && sep.count == 2
+                    ? "\n사용 구간만 분리했습니다(\(formatClock(sep[0]))–\(formatClock(sep[1])), 앞뒤 0.5초 여유 포함). 나머지는 무음입니다."
+                    : ""
+                appendLog("오디오 분리 완료: \(r["seconds"]?.double ?? 0)초 (실시간의 \(r["speed"]?.double ?? 0)배) → \(dir.path)")
+                infoMessage = "오디오를 분리했습니다: " + urls.map(\.lastPathComponent).joined(separator: ", ")
+                    + "\n평균 음량: \(levels)\(scope)"
+                    + (r["warning"]?.string.map { "\n\n주의: \($0)" } ?? "") + "\n\n"
+                    + "원본과 같은 길이에 타임코드가 기록된 WAV입니다. 다빈치에서 원본 클립과 함께 선택해 "
+                    + "'오디오 자동 싱크 → 타임코드 기준'으로 붙인 뒤, Fairlight에서 음악 트랙을 끄고 음성·현장음 크기를 조절하세요."
+            } catch is EngineCancelled {
+                job = nil
+                appendLog("오디오 분리 취소됨 (부분 파일은 삭제됨)")
+            } catch let err as EngineError where err.code == "exists" {
+                job = nil
+                audioOverwrite = dir
+            } catch let err as EngineError where err.code == "range_changed" {
+                job = nil
+                await refreshObjects()
+                if retried {
+                    alertMessage = "오디오 분리를 할 수 없습니다: \(err.message)"
+                } else {
+                    exportAudio(to: dir, overwrite: overwrite, retried: true)
+                }
+            } catch {
+                job = nil
+                appendLog("오디오 분리 실패: \(error.localizedDescription)")
+                alertMessage = "오디오 분리 실패: \(error.localizedDescription)"
+            }
+        }
     }
 
     // MARK: work range ("사용 구간")

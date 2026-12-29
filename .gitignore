@@ -23,3 +23,10 @@ xcuserdata/
 *.xcuserstate
 app/.build/
 app/build/
+
+# Xcode-opened SwiftPM package (per-user schemes/workspace)
+app/.swiftpm/
+
+# Model weights
+*.chpt
+*.ckpt

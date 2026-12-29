@@ -52,24 +52,57 @@ final class EngineClient {
     private var readyContinuation: CheckedContinuation<JSONValue, Error>?
 
     var onLog: ((String) -> Void)?
-    var onExit: ((Int32) -> Void)?
+    /// Exit status, and whether it is a signal number (crash) rather than an exit code.
+    var onExit: ((Int32, Bool) -> Void)?
 
     var isRunning: Bool { process?.isRunning ?? false }
 
-    /// Locate `engine/` (with its uv-created `.venv`): Info.plist `MBEngineDir`, then the
-    /// `MANTYBLUR_ENGINE_DIR` environment variable, then the directories above the executable.
+    /// Python inside an engine directory: the checkout's uv `.venv`, or the standalone Python
+    /// that `make package` embeds in `MantyBlur.app/Contents/Resources/engine/`.
+    nonisolated static func python(in engineDir: URL) -> URL? {
+        [".venv/bin/python", "python/bin/python3"].map { engineDir.appendingPathComponent($0) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    /// An engine embedded in the app bundle (as opposed to a source checkout's).
+    nonisolated static func isEmbedded(_ engineDir: URL) -> Bool {
+        FileManager.default.isExecutableFile(atPath: engineDir.appendingPathComponent("python/bin/python3").path)
+    }
+
+    /// Locate the engine: Info.plist `MBEngineDir`, the `MANTYBLUR_ENGINE_DIR` environment
+    /// variable, the one embedded in the bundle, then `engine/` in the directories above the
+    /// executable and, in debug builds, above this source file (Xcode runs from DerivedData).
     static func findEngineDir(searchingUpFrom extra: [URL] = []) -> URL? {
         var candidates: [URL] = []
         if let s = Bundle.main.object(forInfoDictionaryKey: "MBEngineDir") as? String { candidates.append(URL(fileURLWithPath: s)) }
         if let s = ProcessInfo.processInfo.environment["MANTYBLUR_ENGINE_DIR"] { candidates.append(URL(fileURLWithPath: s)) }
-        for start in [Bundle.main.executableURL].compactMap({ $0 }) + extra {
+        if let r = Bundle.main.resourceURL { candidates.append(r.appendingPathComponent("engine")) }
+        var starts = [Bundle.main.executableURL].compactMap { $0 } + extra
+        #if DEBUG
+        starts.append(URL(fileURLWithPath: #filePath))  // .../app/Sources/MantyBlur/EngineClient.swift
+        #endif
+        for start in starts {
             var dir: URL? = start.deletingLastPathComponent()
             while let d = dir, d.path != "/" {
                 candidates.append(d.appendingPathComponent("engine"))
                 dir = d.deletingLastPathComponent()
             }
         }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent(".venv/bin/python").path) }
+        return candidates.first { python(in: $0) != nil }
+    }
+
+    /// The engine's environment, derived from the app's. Xcode's debug run adds Metal API
+    /// validation (`MTL_DEBUG_LAYER`, …) and injected dylibs; inherited by the engine, the
+    /// validator aborts PyTorch's MPS attention kernels (SIGABRT, exit code 6), so drop them.
+    nonisolated static func engineEnvironment(_ base: [String: String]) -> [String: String] {
+        var env = base.filter { key, _ in
+            !(key.hasPrefix("MTL_") || key.hasPrefix("METAL_") || key == "DYLD_INSERT_LIBRARIES")
+        }
+        // GUI apps get a minimal PATH; ffmpeg/ffprobe come from Homebrew, swiftc from /usr/bin.
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["TQDM_DISABLE"] = "1"  // progress comes through the protocol, not tqdm bars
+        return env
     }
 
     /// Start the engine and wait for its `ready` event.
@@ -78,17 +111,25 @@ final class EngineClient {
         // not kill the app with SIGPIPE.
         signal(SIGPIPE, SIG_IGN)
         let p = Process()
-        p.executableURL = engineDir.appendingPathComponent(".venv/bin/python")
+        guard let python = Self.python(in: engineDir) else {
+            throw EngineError(message: "엔진 Python을 찾을 수 없습니다: \(engineDir.path)")
+        }
+        p.executableURL = python
         p.arguments = ["-m", "mantyblur_engine.server"]
         if let projects = ProcessInfo.processInfo.environment["MANTYBLUR_PROJECTS_DIR"] {
             p.arguments! += ["--projects", projects]  // tests: keep their projects apart from the user's
         }
         p.currentDirectoryURL = engineDir
-        var env = ProcessInfo.processInfo.environment
-        // GUI apps get a minimal PATH; ffmpeg/ffprobe come from Homebrew, swiftc from /usr/bin.
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PYTHONUNBUFFERED"] = "1"
-        env["TQDM_DISABLE"] = "1"  // progress comes through the protocol, not tqdm bars
+        var env = Self.engineEnvironment(ProcessInfo.processInfo.environment)
+        if Self.isEmbedded(engineDir) {
+            // The bundle is sealed by its signature and holds precompiled bytecode: write nothing
+            // into it, and ignore the user's own site-packages.
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
+            for k in ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] { env[k] = nil }  // only the bundle's packages
+            let detector = engineDir.appendingPathComponent("bin/detect_faces")
+            if FileManager.default.isExecutableFile(atPath: detector.path) { env["MANTYBLUR_FACE_DETECTOR"] = detector.path }
+        }
         p.environment = env
 
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
@@ -115,8 +156,8 @@ final class EngineClient {
             DispatchQueue.main.async { MainActor.assumeIsolated { lines.forEach { self?.onLog?($0) } } }
         }
         p.terminationHandler = { [weak self] proc in
-            let code = proc.terminationStatus
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.processExited(code) } }
+            let code = proc.terminationStatus, signaled = proc.terminationReason == .uncaughtSignal
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.processExited(code, signaled: signaled) } }
         }
 
         try p.run()
@@ -184,6 +225,7 @@ final class EngineClient {
     }
 
     private var exitCode: Int32?
+    private var exitSignaled = false
     private var stdoutEOF = false
 
     /// The exit is handled only after both the process ended *and* every stdout line was
@@ -193,20 +235,22 @@ final class EngineClient {
         if let code = exitCode { finish(code) }
     }
 
-    private func processExited(_ code: Int32) {
+    private func processExited(_ code: Int32, signaled: Bool) {
         exitCode = code
+        exitSignaled = signaled
         stdin = nil  // no more writes to a dead pipe
         if stdoutEOF { finish(code) }
     }
 
     private func finish(_ code: Int32) {
-        let err = EngineError(message: "엔진 프로세스가 종료되었습니다 (code \(code)). 로그를 확인하세요.")
+        let what = exitSignaled ? "signal \(code)" : "code \(code)"
+        let err = EngineError(message: "엔진 프로세스가 종료되었습니다 (\(what)). 로그를 확인하세요.")
         readyContinuation?.resume(throwing: err)
         readyContinuation = nil
         for (_, p) in pending { p.continuation.resume(throwing: err) }
         pending.removeAll()
         process = nil
         stdin = nil
-        onExit?(code)
+        onExit?(code, exitSignaled)
     }
 }

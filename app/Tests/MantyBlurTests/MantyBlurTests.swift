@@ -4,6 +4,21 @@ import XCTest
 @testable import MantyBlur
 
 final class ProtocolTests: XCTestCase {
+    func testEngineEnvironmentDropsXcodeMetalValidation() {
+        let env = EngineClient.engineEnvironment([
+            "MTL_DEBUG_LAYER": "1", "METAL_DEVICE_WRAPPER_TYPE": "1",
+            "DYLD_INSERT_LIBRARIES": "/x/libMainThreadChecker.dylib",
+            "HOME": "/Users/me", "MANTYBLUR_ENGINE_DIR": "/e", "PATH": "/usr/bin",
+        ])
+        XCTAssertNil(env["MTL_DEBUG_LAYER"])
+        XCTAssertNil(env["METAL_DEVICE_WRAPPER_TYPE"])
+        XCTAssertNil(env["DYLD_INSERT_LIBRARIES"])
+        XCTAssertEqual(env["HOME"], "/Users/me")
+        XCTAssertEqual(env["MANTYBLUR_ENGINE_DIR"], "/e")
+        XCTAssertTrue(env["PATH"]!.hasPrefix("/opt/homebrew/bin"))
+        XCTAssertEqual(env["PYTHONUNBUFFERED"], "1")
+    }
+
     func testJSONValueRoundTripAndAccessors() throws {
         let line = #"{"id":3,"event":"result","ok":true,"score":null,"r":[[0,4],[9,9]],"faces":[{"box":[0.1,0.2,0.3,0.4]}]}"#
         let v = try JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))
@@ -183,9 +198,18 @@ final class EngineIntegrationTests: XCTestCase {
             XCTAssertTrue(e.message.contains("no tracked objects"), e.message)
         }
 
+        // audio stems need no tracked person; a clip without sound is refused with a code
+        let stems = tmp.appendingPathComponent("stems")
+        do {
+            _ = try await client.call("export_audio", AppModel.audioParams(dir: stems, video: clip, workRange: 0...29, overwrite: false))
+            XCTFail("a clip without audio has no stems")
+        } catch let e as EngineError {
+            XCTAssertEqual(e.code, "no_audio", e.message)
+        }
+
         // closing stdin shuts the engine down cleanly
         let exited = expectation(description: "engine exited")
-        client.onExit = { code in XCTAssertEqual(code, 0); exited.fulfill() }
+        client.onExit = { code, signaled in XCTAssertEqual(code, 0); XCTAssertFalse(signaled); exited.fulfill() }
         client.stop()
         await fulfillment(of: [exited], timeout: 20)
     }
@@ -204,6 +228,18 @@ final class JobProgressTests: XCTestCase {
         XCTAssertEqual(job.rate ?? 0, 10, accuracy: 0.2)
         XCTAssertEqual(job.etaSeconds ?? 0, 90, accuracy: 2)
         XCTAssertEqual(job.fraction ?? 0, 0.1, accuracy: 1e-9)
+    }
+
+    func testAudioJobShowsSpeedAsRealtimeMultiple() {
+        var job = AppModel.Job(label: "오디오 분리", fraction: nil, requestID: nil, cancellable: true)
+        job.unit = "초"
+        job.firstSample = (Date().addingTimeInterval(-10), 0)
+        job.update(EngineProgress(stage: "audio", done: 43, total: 188))
+        XCTAssertEqual(job.rateText, "실시간의 4.3배")
+        job.unit = "프레임"
+        XCTAssertEqual(job.rateText, "4.3 fps")
+        XCTAssertEqual(formatClock(125.34), "2:05.3")
+        XCTAssertEqual(formatClock(-1), "0:00.0")
     }
 
     func testFormatDuration() {
@@ -254,6 +290,16 @@ final class OutputConfirmationTests: XCTestCase {
         model.render(to: out, accepted: c3.accepted)
         XCTAssertEqual(model.renderConfirmation?.accepted.lost, [[1, 50, 64]])
         model.renderConfirmation = nil
+
+        // audio stems: named after the clip, sent with the shown work range
+        let p = AppModel.audioParams(dir: URL(fileURLWithPath: "/out"), video: URL(fileURLWithPath: "/a/GX01.MP4"),
+                                     workRange: 10...20, overwrite: true)
+        XCTAssertEqual(p["out_dir"], .string("/out"))
+        XCTAssertEqual(p["base"], .string("GX01"))
+        XCTAssertEqual(p["work_range"], [.num(10), .num(20)])
+        XCTAssertEqual(p["overwrite"], .bool(true))
+        XCTAssertEqual(model.audioStemURLs(in: URL(fileURLWithPath: "/o")).map(\.lastPathComponent),
+                       ["v_speech.wav", "v_effects.wav", "v_music.wav"])
 
         // a matte to .mp4 is refused before any question
         model.render(to: URL(fileURLWithPath: "/tmp/m.mp4"), kind: .matte)

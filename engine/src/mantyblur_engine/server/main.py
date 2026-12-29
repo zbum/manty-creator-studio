@@ -38,6 +38,8 @@ import cv2
 import numpy as np
 
 from .. import device as dev
+from ..audio import (CHECKPOINT, CHECKPOINT_URL, AudioExportError, checkpoint_path, export_stems, load_separator,
+                     probe_audio, stem_paths, video_frame_times)
 from ..effects import EffectSettings
 from ..faces import detect_faces
 from ..masks import CONT_VERSION, FrameResult, MaskStore, merge_ranges, segments, subtract_range, update_continuity
@@ -49,7 +51,8 @@ from ..tracking import CancelledError, ChunkedTracker, Prompt, build_predictor, 
 PROTOCOL_VERSION = 1
 DEFAULT_CKPT_DIR = Path.home() / ".cache/mantyblur/checkpoints"
 DEFAULT_PROJECTS_DIR = Path.home() / "Library/Caches/MantyBlur/projects"
-HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte"}
+HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte",
+         "export_audio"}
 LIGHT = {"overlay", "status", "faces", "hello"}
 
 
@@ -57,7 +60,8 @@ class RequestError(Exception):
     """A request the engine cannot serve (bad params, missing project...): reported, not fatal.
 
     ``code`` is a stable machine-readable reason for errors the app reacts to (the message is
-    user-facing text and may change): ``unanalysed``, ``suspect``, ``lost``, ``range_changed``.
+    user-facing text and may change): ``unanalysed``, ``suspect``, ``lost``, ``range_changed``,
+    ``vfr``, ``exists``, ``no_audio``, ``model_missing``.
     """
 
     def __init__(self, message: str, code: str | None = None):
@@ -111,6 +115,7 @@ class Server:
         self.project: Project | None = None  # swapped in one assignment; read by both workers
         self._predictor = None
         self._predictor_model: str | None = None
+        self._separator = None  # audio stem model, loaded on first use (tests may preset a fake)
         self._lock = threading.Lock()  # guards the three fields below
         self._live: set = set()     # ids queued or running
         self._cancel: set = set()   # subset of _live asked to stop
@@ -507,6 +512,18 @@ class Server:
         return {"frame": frame, "present": present, "failed": failed,
                 "mask_png": _png_b64(rgba) if present else None}
 
+    def _check_source(self, proj: Project, p: dict) -> Path:
+        """The project's source, unchanged since analysis, and the work range the app showed."""
+        wi = proj.wi
+        video = Path(wi["video"])
+        if not video.is_file() or _source_stamp(video) != wi.get("source_stamp"):
+            raise RequestError("원본 영상이 분석 이후 바뀌었거나 없습니다. 영상을 다시 열어 분석하세요.")
+        # The app sends the work range it showed the user; if it changed since, every answer below
+        # may be about other frames: ask again.
+        if p.get("work_range") is not None and [int(x) for x in p["work_range"]] != list(self._work_range(proj)):
+            raise RequestError("사용 구간이 바뀌었습니다. 다시 확인하세요.", code="range_changed")
+        return video
+
     def _check_output(self, proj: Project, p: dict) -> tuple[list[dict], Path, Path]:
         """Checks shared by every output (render, matte): returns (objects, source, out)."""
         wi = proj.wi
@@ -521,13 +538,7 @@ class Server:
         out = Path(p["out"]).expanduser().resolve()
         if out == video.resolve() or (out.exists() and out.samefile(video)):
             raise RequestError("출력 파일이 원본 영상과 같습니다. 다른 이름으로 저장하세요.")
-        if not video.is_file() or _source_stamp(video) != wi.get("source_stamp"):
-            raise RequestError("원본 영상이 분석 이후 바뀌었거나 없습니다. 영상을 다시 열어 분석하세요.")
-        # The app sends the work range it showed the user; if it changed since, every answer below
-        # may be about other frames: ask again.
-        wr = list(self._work_range(proj))
-        if p.get("work_range") is not None and [int(x) for x in p["work_range"]] != wr:
-            raise RequestError("사용 구간이 바뀌었습니다. 다시 확인하세요.", code="range_changed")
+        self._check_source(proj, p)
         # Each risk the user accepts is sent as the exact [obj, a, b] list they were shown; any
         # other set (stale app list, range changed meanwhile) is refused and asked about again.
         for key, accept, code, what in (
@@ -572,6 +583,64 @@ class Server:
         return {"out": str(out), "frames": st.frames, "covered_frames": st.covered_frames,
                 "seconds": round(st.seconds, 1), "fps": round(st.fps, 1),
                 "box_fallback_frames": {str(k): v for k, v in (st.box_fallback_frames or {}).items()}}
+
+    def cmd_export_audio(self, rid, p) -> dict:
+        """Speech / effects / music WAV stems of the clip's sound (see ``audio``), separated inside
+        the work range, silent outside it, timecode-stamped to line up with the source.
+
+        ``out_dir``: folder; ``base``: file name stem (default: the source's), giving
+        ``<base>_speech.wav`` etc. Existing files are only replaced with ``overwrite: true``.
+        Needs no tracked person."""
+        proj = self._need_project()
+        video = self._check_source(proj, p)
+        out_dir = Path(p["out_dir"]).expanduser().resolve()
+        base = str(p.get("base") or video.stem)
+        if (not base or base in (".", "..") or any(c in base for c in "/:\x00")
+                or (base.startswith(".") and base != video.stem)):
+            raise RequestError(f"잘못된 파일 이름: {base!r}")
+        if out_dir.exists() and not out_dir.is_dir():
+            raise RequestError(f"저장 위치가 폴더가 아닙니다: {out_dir}")
+        paths = stem_paths(out_dir, base)
+        existing = sorted(q.name for q in paths.values() if q.exists())
+        if existing and not p.get("overwrite"):
+            raise RequestError("이미 있는 파일: " + ", ".join(existing), code="exists")
+        src = probe_audio(video)
+        if src is None or src.num_samples <= 0:
+            raise RequestError("이 영상에는 오디오가 없습니다.", code="no_audio")
+        if self._separator is None:
+            if not checkpoint_path(self.ckpt_dir).is_file():
+                raise RequestError(
+                    f"음성 분리 모델이 없습니다. {CHECKPOINT} 를 {self.ckpt_dir} 에 내려받으세요 "
+                    f"(README 참고: {CHECKPOINT_URL}).", code="model_missing")
+            try:
+                self._separator = load_separator(self.ckpt_dir, self.device)
+            except AudioExportError as e:
+                raise RequestError(str(e), code="model_missing") from None
+        n = proj.wi["num_frames"]
+        lo, hi = self._work_range(proj)
+        time_range = None
+        if (lo, hi) != (0, n - 1):
+            if probe(video).is_vfr:
+                # frame index / fps drifts on variable-rate clips: use the frames' real times
+                times = video_frame_times(video)
+                if len(times) < 2:
+                    raise RequestError("영상 프레임 시간을 읽을 수 없습니다.")
+                t0 = times[min(lo, len(times) - 1)]
+                t1 = times[hi + 1] if hi + 1 < len(times) else times[-1] + (times[-1] - times[-2])
+                time_range = (t0 - src.video_start, t1 - src.video_start)
+            else:
+                fps = float(proj.wi.get("fps") or 0) or float(src.frame_rate)
+                time_range = (lo / fps, (hi + 1) / fps)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            st = export_stems(src, self._separator, paths, time_range, progress=self._progress(rid, "audio"),
+                              overwrite=bool(p.get("overwrite")))
+        except AudioExportError as e:
+            raise RequestError(str(e)) from None
+        return {"paths": {k: str(v) for k, v in paths.items()}, "seconds": round(st.seconds, 1),
+                "speed": round(st.speed, 1), "separated": [round(x, 3) for x in st.separated],
+                "level_db": st.level_db, "sample_rate": st.sample_rate, "num_samples": st.num_samples,
+                "time_reference": st.time_reference, "timecode": src.timecode, "warning": st.warning}
 
     def cmd_render(self, rid, p) -> dict:
         """Render every object of the project. There is deliberately no way to leave one out:

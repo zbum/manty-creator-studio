@@ -86,18 +86,31 @@ struct Sidebar: View {
                 }
             }
 
+            Section("오디오 (음악 제거·음성 강조)") {
+                Button { audioPanel(app) } label: { Label("오디오 분리 내보내기…", systemImage: "waveform") }
+                    .help("소리를 음성·현장음·음악 WAV 3개로 나눕니다 (로컬 AI, 인물 추적 없이도 가능). 다빈치에서 음악 트랙을 끄고 음성·현장음 크기를 조절하세요.")
+                    .disabled(app.project == nil || app.busy || app.draft != nil)
+                Text(app.project?.hasWorkRange == true
+                     ? "사용 구간(±0.5초)만 분리, 나머지는 무음 · 실시간의 약 4배 속도"
+                     : "타임코드 포함 WAV 3개 · 실시간의 약 4배 속도 (I/O로 사용 구간을 정하면 그 부분만)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section {
                 DisclosureGroup("엔진 로그", isExpanded: $showLog) {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 1) {
-                                ForEach(Array(app.log.suffix(200).enumerated()), id: \.offset) { i, l in
-                                    Text(l).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).id(i)
+                                ForEach(app.log.suffix(200)) { l in
+                                    Text(l.text).font(.system(size: 10, design: .monospaced))
+                                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled).id(l.id)
                                 }
                             }
                         }
                         .frame(height: 180)
-                        .onChange(of: app.log.count) { _, _ in proxy.scrollTo(min(app.log.count, 200) - 1) }
+                        .onChange(of: app.log.last?.id) { _, id in if let id { proxy.scrollTo(id, anchor: .bottom) } }
                     }
                 }
             }
