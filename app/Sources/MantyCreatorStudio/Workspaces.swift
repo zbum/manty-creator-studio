@@ -1,21 +1,29 @@
 import SwiftUI
 
-/// Tool switcher in the window toolbar: the clip tools (one opened file) apart from the
-/// stand-alone ones.
+/// Tool switcher in the window toolbar, in work order: home, then one group per stage
+/// (shooting, before the edit, after the edit).
 struct ToolPicker: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
-        HStack(spacing: 14) {
-            group(AppModel.Tool.allCases.filter(\.usesClip), help: "열린 파일 하나로 작업하는 도구")
-            group(AppModel.Tool.allCases.filter { !$0.usesClip }, help: "따로 쓰는 도구")
+        HStack(spacing: 10) {
+            Button { app.tool = .home } label: { Image(systemName: AppModel.Tool.home.symbol) }
+                .help("작업 순서 (⌘0)")
+                .buttonStyle(.bordered)
+                .tint(app.tool == .home ? .accentColor : nil)
+            ForEach(AppModel.Stage.allCases) { stage in
+                HStack(spacing: 4) {
+                    Text(stage.title).font(.caption).foregroundStyle(.secondary).fixedSize()
+                    group(AppModel.Tool.allCases.filter { $0.stage == stage })
+                }
+            }
         }
-        .help("작업 도구 전환 (⌘1–⌘5)")
+        .help("작업 도구 전환 (⌘0–⌘6)")
     }
 
-    private func group(_ tools: [AppModel.Tool], help: String) -> some View {
-        Picker(help, selection: Binding<AppModel.Tool?>(get: { tools.contains(app.tool) ? app.tool : nil },
-                                                        set: { if let t = $0 { app.tool = t } })) {
+    private func group(_ tools: [AppModel.Tool]) -> some View {
+        Picker("", selection: Binding<AppModel.Tool?>(get: { tools.contains(app.tool) ? app.tool : nil },
+                                                      set: { if let t = $0 { app.tool = t } })) {
             ForEach(tools) { t in Text(t.rawValue).tag(Optional(t)) }
         }
         .pickerStyle(.segmented)
@@ -128,7 +136,7 @@ struct PlannedToolView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    static let stage: [AppModel.Tool: String] = [.subtitles: "2단계", .prompter: "3단계", .routeMap: "4단계"]
+    static let stage: [AppModel.Tool: String] = [.subtitles: "다음 단계", .prompter: "이후 단계", .routeMap: "이후 단계"]
     static let plan: [AppModel.Tool: [String]] = [
         .subtitles: ["분리한 음성 트랙을 로컬 음성 인식으로 받아쓰기 (영상은 이 Mac 밖으로 나가지 않음)",
                      "원본 타임코드에 맞춘 SRT — 다빈치에 바로 가져오기",

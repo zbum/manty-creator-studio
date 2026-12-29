@@ -51,10 +51,13 @@ struct CreatorStudioApp: App {
                 Button("파일 열기…") { openPanel(model) }.keyboardShortcut("o")
             }
             CommandMenu("도구") {
+                // ⌘0 = work order, then the tools in work order
                 ForEach(Array(AppModel.Tool.allCases.enumerated()), id: \.element) { i, t in
                     Button(t.rawValue) { model.tool = t }
-                        .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+                        .keyboardShortcut(KeyEquivalent(Character("\(i)")), modifiers: .command)
                 }
+                Divider()
+                Button("타임라인 가져오기…") { timelinePanel(model) }.keyboardShortcut("i", modifiers: [.command, .shift])
             }
         }
     }

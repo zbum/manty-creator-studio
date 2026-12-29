@@ -41,7 +41,7 @@ import numpy as np
 from .. import device as dev
 from ..audio import (CHECKPOINT, CHECKPOINT_URL, STEMS, AudioExportError, checkpoint_path, export_stems,
                      load_separator, probe_audio, stem_paths, video_frame_times)
-from .. import stem_cache
+from .. import stem_cache, timeline_import
 from ..remix import DEFAULT_GAINS_DB, check_not_source, gains_linear, output_suffix, remix
 from ..effects import EffectSettings
 from ..faces import detect_faces
@@ -56,7 +56,7 @@ DEFAULT_CKPT_DIR = Path.home() / ".cache/mantyblur/checkpoints"
 DEFAULT_PROJECTS_DIR = Path.home() / "Library/Caches/MantyBlur/projects"
 HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte",
          "export_audio", "remix", "analyze_audio"}
-LIGHT = {"overlay", "status", "faces", "hello", "probe"}
+LIGHT = {"overlay", "status", "faces", "hello", "probe", "import_timeline"}
 
 
 class RequestError(Exception):
@@ -350,6 +350,14 @@ class Server:
         return {"path": str(path), "has_video": has_video, "has_audio": a is not None, "duration": duration,
                 "sample_rate": a.sample_rate if a else None, "channels": a.channels if a else None,
                 "timecode": a.timecode if a else None}
+
+    def cmd_import_timeline(self, rid, p) -> dict:
+        """An edited timeline exported from DaVinci Resolve (``.otio`` / ``.fcpxml``): its clips
+        (track, file, source and record seconds) and, per file, the source ranges the edit uses."""
+        try:
+            return timeline_import.load(Path(p["path"]).expanduser()).to_json()
+        except timeline_import.TimelineError as e:
+            raise RequestError(str(e)) from None
 
     def cmd_open(self, rid, p) -> dict:
         video = Path(p["video"]).expanduser().resolve()

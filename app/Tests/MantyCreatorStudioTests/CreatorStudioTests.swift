@@ -5,8 +5,38 @@ import XCTest
 
 final class ToolTests: XCTestCase {
     func testClipToolsAndShortcutsOrder() {
-        XCTAssertEqual(AppModel.Tool.allCases, [.mosaic, .audio, .subtitles, .prompter, .routeMap])
-        XCTAssertEqual(AppModel.Tool.allCases.filter(\.usesClip), [.mosaic, .audio, .subtitles])
+        // work order: home, shooting, before the edit, after the edit (⌘0…⌘6)
+        XCTAssertEqual(AppModel.Tool.allCases, [.home, .prompter, .audio, .timeline, .mosaic, .subtitles, .routeMap])
+        XCTAssertEqual(AppModel.Tool.allCases.filter(\.usesClip), [.audio, .mosaic, .subtitles])
+        XCTAssertEqual(AppModel.Tool.allCases.compactMap(\.stage),
+                       [.shoot, .beforeEdit, .afterEdit, .afterEdit, .afterEdit, .afterEdit])
+    }
+
+    func testImportedTimelineAndUsedFrames() throws {
+        let r: JSONValue = [
+            "name": "편집", "fps": .number(29.97), "duration": .number(20),
+            "clips": [
+                ["track": "V1", "kind": "video", "name": "a", "path": "/x/a.MP4", "exists": .bool(true),
+                 "source_in": .number(10), "source_out": .number(15), "record_in": .number(0), "record_out": .number(5)],
+                ["track": "V2", "kind": "video", "name": "b", "path": .null, "exists": .bool(false),
+                 "source_in": .number(0), "source_out": .number(2), "record_in": .number(1), "record_out": .number(3)],
+                ["track": "A1", "kind": "audio", "name": "a", "path": "/x/a.MP4", "exists": .bool(true),
+                 "source_in": .number(10), "source_out": .number(15), "record_in": .number(0), "record_out": .number(5)],
+            ],
+            "files": [["path": "/x/a.MP4", "exists": .bool(true), "used": [[.number(10), .number(15)], [.number(30), .number(31)]],
+                       "used_video": [[.number(10), .number(15)]]]],
+        ]
+        let t = try ImportedTimeline(r, source: URL(fileURLWithPath: "/x/e.otio"))
+        XCTAssertEqual(t.tracks, ["V2", "V1", "A1"])  // editor order: upper video tracks first
+        XCTAssertEqual(t.clips.count, 3)
+        XCTAssertTrue(t.clips[2].isAudio)
+        XCTAssertEqual(t.file("/x/a.MP4")?.usedSeconds ?? 0, 6, accuracy: 1e-9)
+        XCTAssertNil(t.file(nil))
+        XCTAssertEqual(t.file("/x/a.MP4")?.usedVideo, [10...15])
+        // used seconds → frames on the open video: 10 s–31 s at 30 fps of a 1000-frame clip
+        XCTAssertEqual(AppModel.frames(of: 10...31, fps: 30, numFrames: 1000), 300...929)
+        XCTAssertEqual(AppModel.frames(of: 10...99, fps: 30, numFrames: 1000), 300...999)  // clamped
+        XCTAssertThrowsError(try ImportedTimeline(["name": "x"], source: URL(fileURLWithPath: "/x")))
     }
 }
 
@@ -358,7 +388,7 @@ final class OutputConfirmationTests: XCTestCase {
                                      workRange: 10...20, overwrite: true)
         XCTAssertEqual(p["out_dir"], .string("/out"))
         XCTAssertEqual(p["base"], .string("GX01"))
-        XCTAssertEqual(p["work_range"], [.num(10), .num(20)])
+        XCTAssertEqual(p["work_range"], [.number(10), .number(20)])
         XCTAssertEqual(p["overwrite"], .bool(true))
         XCTAssertNil(p["source"])
         // an audio-only file: separated whole, sent as `source` (no project, no work range)
@@ -369,12 +399,12 @@ final class OutputConfirmationTests: XCTestCase {
         XCTAssertNil(a["work_range"])
         // replacing the sound: default gains (music off, speech +4, effects -6), work range or source
         var g = RemixGains()
-        XCTAssertEqual(g.json, ["speech": .num(4), "effects": .num(-6), "music": .null])
+        XCTAssertEqual(g.json, ["speech": .number(4), "effects": .number(-6), "music": .null])
         XCTAssertEqual(g.suffix, "_음악제거")
         let r = AppModel.remixParams(out: URL(fileURLWithPath: "/o/x.mov"), media: URL(fileURLWithPath: "/a/GX01.MP4"),
                                      workRange: 10...20, gains: g, overwrite: true)
         XCTAssertEqual(r["out"], .string("/o/x.mov"))
-        XCTAssertEqual(r["work_range"], [.num(10), .num(20)])
+        XCTAssertEqual(r["work_range"], [.number(10), .number(20)])
         XCTAssertNil(r["source"])
         g.effects.on = false
         XCTAssertEqual(g.suffix, "_음성만")
@@ -384,7 +414,7 @@ final class OutputConfirmationTests: XCTestCase {
         let ra = AppModel.remixParams(out: URL(fileURLWithPath: "/o/n.wav"), media: URL(fileURLWithPath: "/m/n.m4a"),
                                       workRange: nil, gains: g, overwrite: true)
         XCTAssertEqual(ra["source"], .string("/m/n.m4a"))
-        XCTAssertEqual(ra["gains"], ["speech": .num(4), "effects": .null, "music": .null])
+        XCTAssertEqual(ra["gains"], ["speech": .number(4), "effects": .null, "music": .null])
         XCTAssertNil(ra["work_range"])
         XCTAssertEqual(AppModel.analyzeParams(audioFile: nil, onlyCached: true), ["only_cached": .bool(true)])
         // where playback starts in the sound files: sound starting late waits, early skips

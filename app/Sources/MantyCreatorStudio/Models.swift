@@ -283,3 +283,78 @@ enum FacePrompt {
         return (box, points)
     }
 }
+
+
+/// An edited timeline exported from DaVinci Resolve (engine `import_timeline`).
+struct ImportedTimeline: Equatable {
+    struct Clip: Equatable, Identifiable {
+        let id: Int
+        let track: String          // "V1", "A1"
+        let isAudio: Bool
+        let name: String
+        let path: String?
+        let exists: Bool
+        let source: ClosedRange<Double>   // seconds from the file's start
+        let record: ClosedRange<Double>   // seconds on the timeline
+    }
+    struct File: Equatable, Identifiable {
+        var id: String { path }
+        let path: String
+        let exists: Bool
+        let used: [ClosedRange<Double>]   // merged source ranges the edit uses (all tracks)
+        let usedVideo: [ClosedRange<Double>]  // … on video tracks: what viewers see
+        var name: String { (path as NSString).lastPathComponent }
+        var usedSeconds: Double { used.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) } }
+    }
+
+    let source: URL
+    let name: String
+    let fps: Double
+    let duration: Double
+    let clips: [Clip]
+    let files: [File]
+    /// What the import skipped or could not place (compound clips, unknown media start…).
+    let warnings: [String]
+
+    /// Track names, video first ("V2" above "V1" as in an editor), then audio.
+    var tracks: [String] {
+        let names = Set(clips.map(\.track))
+        let v = names.filter { $0.hasPrefix("V") }.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+        let a = names.filter { $0.hasPrefix("A") }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return v + a
+    }
+
+    var start: Double { clips.map(\.record.lowerBound).min() ?? 0 }
+    /// Timeline time the view spans (from `start`): the declared duration or the last clip end.
+    var span: Double { max(duration, clips.map(\.record.upperBound).max() ?? 0) - start }
+
+    func file(_ path: String?) -> File? { files.first { $0.path == path } }
+
+    init(_ r: JSONValue, source: URL) throws {
+        func range(_ v: JSONValue?) -> ClosedRange<Double>? {
+            guard let a = v?.array, a.count == 2, let lo = a[0].double, let hi = a[1].double, hi >= lo else { return nil }
+            return lo...hi
+        }
+        guard let clips = r["clips"]?.array, let files = r["files"]?.array else {
+            throw EngineError(message: "타임라인 결과를 읽을 수 없습니다", code: nil)
+        }
+        self.source = source
+        name = r["name"]?.string ?? source.deletingPathExtension().lastPathComponent
+        fps = r["fps"]?.double ?? 0
+        duration = r["duration"]?.double ?? 0
+        self.clips = clips.enumerated().compactMap { i, c in
+            guard let si = c["source_in"]?.double, let so = c["source_out"]?.double,
+                  let ri = c["record_in"]?.double, let ro = c["record_out"]?.double else { return nil }
+            return Clip(id: i, track: c["track"]?.string ?? "V1", isAudio: c["kind"]?.string == "audio",
+                        name: c["name"]?.string ?? "", path: c["path"]?.string, exists: c["exists"]?.bool ?? false,
+                        source: si...max(si, so), record: ri...max(ri, ro))
+        }
+        warnings = (r["warnings"]?.array ?? []).compactMap(\.string)
+        self.files = files.compactMap { f in
+            guard let p = f["path"]?.string else { return nil }
+            return File(path: p, exists: f["exists"]?.bool ?? false,
+                        used: (f["used"]?.array ?? []).compactMap { range($0) },
+                        usedVideo: (f["used_video"]?.array ?? []).compactMap { range($0) })
+        }
+    }
+}

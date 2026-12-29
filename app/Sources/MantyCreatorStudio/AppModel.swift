@@ -8,19 +8,47 @@ final class AppModel: ObservableObject {
     enum Mode: String, CaseIterable, Identifiable { case edit = "선택·검토", result = "결과 재생"; var id: String { rawValue } }
 
     /// The studio's tools (window toolbar). Mosaic, audio and subtitles work on the opened clip.
+    /// Where a tool sits in a travel video's work order: shooting, before the edit (DaVinci),
+    /// after the edit. The toolbar and the home screen follow this order.
+    enum Stage: Int, CaseIterable, Identifiable {
+        case shoot = 1, beforeEdit, afterEdit
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .shoot: "① 촬영"
+            case .beforeEdit: "② 편집 전"
+            case .afterEdit: "③ 편집 후"
+            }
+        }
+    }
+
     enum Tool: String, CaseIterable, Identifiable {
-        case mosaic = "모자이크", audio = "오디오", subtitles = "자막", prompter = "프롬프터", routeMap = "동선 지도"
+        case home = "작업 순서"
+        case prompter = "프롬프터"
+        case audio = "소리 정리"
+        case timeline = "타임라인", mosaic = "모자이크", subtitles = "자막", routeMap = "동선 지도"
         var id: String { rawValue }
         var symbol: String {
             switch self {
-            case .mosaic: "person.crop.rectangle"
-            case .audio: "waveform"
-            case .subtitles: "captions.bubble"
+            case .home: "list.number"
             case .prompter: "text.viewfinder"
+            case .audio: "waveform"
+            case .timeline: "rectangle.split.3x1"
+            case .mosaic: "person.crop.rectangle"
+            case .subtitles: "captions.bubble"
             case .routeMap: "map"
             }
         }
+        /// Works on the one opened file.
         var usesClip: Bool { [.mosaic, .audio, .subtitles].contains(self) }
+        var stage: Stage? {
+            switch self {
+            case .home: nil
+            case .prompter: .shoot
+            case .audio: .beforeEdit
+            case .timeline, .mosaic, .subtitles, .routeMap: .afterEdit
+            }
+        }
     }
 
     struct Job: Equatable {
@@ -153,7 +181,7 @@ final class AppModel: ObservableObject {
     }
 
     // viewer
-    @Published var tool: Tool = .mosaic {
+    @Published var tool: Tool = .home {
         // Frame playback and the result player live in the mosaic tool; don't keep them running unseen.
         didSet {
             if tool != .mosaic { stopPlaying(); resultPlayer?.pause() }
@@ -194,7 +222,9 @@ final class AppModel: ObservableObject {
     @Published var renderConfirmation: RenderConfirmation?
     private var openWhenReady: URL?
 
-    var busy: Bool { job != nil }
+    var busy: Bool { job != nil || probing }
+    /// A file is being probed before it opens (no job yet): a second open waits.
+    @Published private var probing = false
     var engineReady: Bool { if case .ready = engineState { return true }; return false }
 
     // MARK: engine
@@ -223,6 +253,7 @@ final class AppModel: ObservableObject {
                 let ready = try await client.start(engineDir: dir)
                 engineState = .ready(device: ready["device"]?.string ?? "?")
                 appendLog("engine ready: \(dir.path) device=\(ready["device"]?.string ?? "?")")
+                reloadTimeline()
                 if let url = openWhenReady {
                     openWhenReady = nil
                     openMedia(url)
@@ -287,14 +318,20 @@ final class AppModel: ObservableObject {
 
     /// Open a video (analysis frames, every clip tool) or an audio-only file (audio and subtitle
     /// tools; nothing to prepare). The engine says which it is.
-    func openMedia(_ url: URL) {
+    func openMedia(_ url: URL, workSeconds: ClosedRange<Double>? = nil) {
         guard engineReady, !busy else { return }
+        // from the timeline: the part the edit uses becomes the work range of this file only;
+        // opened by hand: the file keeps its own work range
+        pendingWork = workSeconds.map { (url, $0) }
+        probing = true
         Task {
             do {
                 let r = try await engine.call("probe", ["path": .string(url.path)])
+                probing = false
                 if r["has_video"]?.bool == true {
                     openVideo(url)
                 } else {
+                    pendingWork = nil
                     let info = try AudioFileInfo(r)
                     closeProject()
                     audioFile = info
@@ -302,6 +339,8 @@ final class AppModel: ObservableObject {
                     appendLog("오디오 파일 열기: \(info.url.lastPathComponent) (\(formatDuration(info.duration)))")
                 }
             } catch {
+                probing = false
+                pendingWork = nil
                 alertMessage = "열 수 없는 파일입니다: \(error.localizedDescription)"
             }
         }
@@ -325,9 +364,10 @@ final class AppModel: ObservableObject {
     func openVideo(_ url: URL) {
         if !tool.usesClip { tool = .mosaic }
         stopPlaying()
-        guard beginJob("분석 프레임 준비") else { return }
+        if let w = pendingWork, !Self.sameFile(w.url, url) { pendingWork = nil }
+        guard beginJob("분석 프레임 준비") else { pendingWork = nil; return }
         Task {
-            guard let r = await runJob("open", ["video": .string(url.path)]) else { return }
+            guard let r = await runJob("open", ["video": .string(url.path)]) else { pendingWork = nil; return }
             do {
                 let p = try ProjectInfo(r)
                 let same = p.video == project?.video
@@ -342,7 +382,9 @@ final class AppModel: ObservableObject {
                     mode = .edit
                 }
                 setFrame(same ? frame : 0)
+                applyPendingWorkRange()
             } catch {
+                pendingWork = nil
                 alertMessage = error.localizedDescription
             }
         }
@@ -909,6 +951,94 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: work range ("사용 구간")
+
+    // MARK: edited timeline (after the edit)
+
+    /// The DaVinci timeline last imported; reopened when the app starts.
+    @Published private(set) var timeline: ImportedTimeline?
+    private static let timelineKey = "lastTimelinePath"
+    /// Source seconds to use as the work range once this video (and only this one) is open.
+    private var pendingWork: (url: URL, seconds: ClosedRange<Double>)?
+    private var timelineLoads = 0
+
+    func importTimeline(_ url: URL, quiet: Bool = false) {
+        guard engineReady else { return }
+        timelineLoads += 1
+        let load = timelineLoads
+        Task {
+            do {
+                let r = try await engine.call("import_timeline", ["path": .string(url.path)])
+                guard load == timelineLoads else { return }  // a later import wins
+                let t = try ImportedTimeline(r, source: url)
+                timeline = t
+                UserDefaults.standard.set(url.path, forKey: Self.timelineKey)
+                let missing = t.files.filter { !$0.exists }.count
+                appendLog("타임라인 가져오기: \(t.name) — 클립 \(t.clips.count)개, 파일 \(t.files.count)개"
+                          + (missing > 0 ? ", 찾을 수 없는 파일 \(missing)개" : ""))
+                for w in t.warnings { appendLog("타임라인 주의: \(w)") }
+                if !quiet { tool = .timeline }
+            } catch {
+                if !quiet { alertMessage = "타임라인을 가져올 수 없습니다: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    /// Reopen the last imported timeline (at engine start).
+    func reloadTimeline() {
+        guard timeline == nil, let p = UserDefaults.standard.string(forKey: Self.timelineKey),
+              FileManager.default.fileExists(atPath: p) else { return }
+        importTimeline(URL(fileURLWithPath: p), quiet: true)
+    }
+
+    func forgetTimeline() {
+        timeline = nil
+        UserDefaults.standard.removeObject(forKey: Self.timelineKey)
+    }
+
+    /// Open a file of the timeline in a tool with the part the edit uses as its work range
+    /// (whole span of its uses), so tracking and review cover only what viewers see.
+    func openFromTimeline(_ file: ImportedTimeline.File, in tool: Tool) {
+        guard file.exists, engineReady, !busy, draft == nil else { return }
+        let url = URL(fileURLWithPath: file.path)
+        // mosaic: only what viewers see (video tracks); sound: every use
+        let ranges = tool == .mosaic && !file.usedVideo.isEmpty ? file.usedVideo : file.used
+        let used = ranges.first.flatMap { lo in ranges.last.map { lo.lowerBound...$0.upperBound } }
+        self.tool = tool
+        if project.map({ Self.sameFile($0.video, url) }) == true {
+            pendingWork = used.map { (url, $0) }
+            applyPendingWorkRange()
+        } else {
+            openMedia(url, workSeconds: used)  // probes: an audio-only file opens in the sound tool
+        }
+    }
+
+    /// Frames of a source-seconds range on the open video (fps-based).
+    /// Same file on disk, whatever the path spelling (symlinks, `..`, Unicode form).
+    nonisolated static func sameFile(_ a: URL, _ b: URL) -> Bool {
+        let ra = a.standardizedFileURL.resolvingSymlinksInPath(), rb = b.standardizedFileURL.resolvingSymlinksInPath()
+        if ra.path.precomposedStringWithCanonicalMapping == rb.path.precomposedStringWithCanonicalMapping { return true }
+        let ia = try? ra.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let ib = try? rb.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        if let ia, let ib { return ia.isEqual(ib) }
+        return false
+    }
+
+    nonisolated static func frames(of seconds: ClosedRange<Double>, fps: Double, numFrames: Int) -> ClosedRange<Int> {
+        // seconds come rounded to 1 µs: snap values within 1/1000 frame of a frame boundary to it
+        func snap(_ v: Double) -> Double { abs(v - v.rounded()) < 1e-3 ? v.rounded() : v }
+        let lo = max(0, min(numFrames - 1, Int(snap(seconds.lowerBound * fps).rounded(.down))))
+        let hi = max(lo, min(numFrames - 1, Int(snap(seconds.upperBound * fps).rounded(.up)) - 1))
+        return lo...hi
+    }
+
+    private func applyPendingWorkRange() {
+        guard let (url, s) = pendingWork, let p = project else { return }
+        pendingWork = nil
+        guard Self.sameFile(p.video, url) else { return }
+        let r = Self.frames(of: s, fps: p.fps, numFrames: p.numFrames)
+        if r != p.workRange { setWorkRange(r) }
+        setFrame(r.lowerBound)
+    }
 
     /// In after the current Out (or Out before In) resets the other bound to the clip end
     /// (start), as editors do, instead of collapsing the range to one frame.

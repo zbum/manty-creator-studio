@@ -8,6 +8,8 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             switch app.tool {
+            case .home: WorkflowHome()
+            case .timeline: TimelineWorkspace()
             case .mosaic: MosaicWorkspace()
             case .audio: AudioWorkspace()
             case .subtitles, .prompter, .routeMap: PlannedToolView(tool: app.tool)
