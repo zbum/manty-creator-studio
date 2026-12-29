@@ -16,8 +16,14 @@ struct ContentView: View {
             StatusBar()
         }
         .toolbar {
-            ToolbarItem(placement: .principal) { ToolPicker() }
-            ToolbarItem(placement: .primaryAction) { OpenedFileBadge() }
+            // one item: two separate ones (centre + right) overlapped in a narrow window
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 18) {
+                    ToolPicker()
+                    Divider().frame(height: 18)
+                    OpenedFileBadge()
+                }
+            }
         }
         .navigationTitle("Manty Creator Studio")
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in

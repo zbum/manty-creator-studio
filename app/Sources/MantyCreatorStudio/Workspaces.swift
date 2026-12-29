@@ -41,6 +41,7 @@ struct OpenedFileBadge: View {
                 .help("영상 또는 오디오 파일 열기 (⌘O)")
                 .disabled(!engineReady(app) || app.busy)
         }
+        .fixedSize()
         .opacity(app.tool.usesClip ? 1 : 0.45)
     }
 }
