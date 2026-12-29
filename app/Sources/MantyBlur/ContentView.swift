@@ -42,9 +42,20 @@ struct ContentView: View {
             Button("취소", role: .cancel) {}
         } message: { req in Text(req.message) }
         .alert("완료", isPresented: Binding(get: { app.infoMessage != nil }, set: { if !$0 { app.infoMessage = nil } })) {
-            Button("Finder에서 보기") { app.infoMessage = nil; app.revealLastMatte() }
+            Button("Finder에서 보기") { app.infoMessage = nil; app.revealOutputs() }
             Button("확인", role: .cancel) { app.infoMessage = nil }
         } message: { Text(app.infoMessage ?? "") }
+        .alert("이미 있는 오디오 파일", isPresented: Binding(get: { app.audioOverwrite != nil }, set: { if !$0 { app.audioOverwrite = nil } }),
+               presenting: app.audioOverwrite) { dir in
+            Button("덮어쓰기", role: .destructive) {
+                app.audioOverwrite = nil
+                app.exportAudio(to: dir, overwrite: true)
+            }
+            Button("취소", role: .cancel) {}
+        } message: { dir in
+            Text("\(dir.lastPathComponent) 폴더에 같은 이름의 파일이 있습니다:\n"
+                 + app.audioStemURLs(in: dir).map(\.lastPathComponent).joined(separator: "\n") + "\n\n새로 분리한 파일로 바꿀까요?")
+        }
     }
 }
 
@@ -85,6 +96,26 @@ struct EmptyState: View {
     }
     p.message = msg
     if p.runModal() == .OK, let url = p.url { app.render(to: url, kind: kind) }
+}
+
+/// Folder for the audio stems (three WAVs named after the clip).
+@MainActor func audioPanel(_ app: AppModel) {
+    guard let project = app.project else { return }
+    let p = NSOpenPanel()
+    p.canChooseDirectories = true
+    p.canChooseFiles = false
+    p.canCreateDirectories = true
+    p.allowsMultipleSelection = false
+    p.directoryURL = project.video.deletingLastPathComponent()
+    p.prompt = "여기에 저장"
+    let base = project.video.deletingPathExtension().lastPathComponent
+    var msg = "\(base)_speech.wav(음성) · _effects.wav(현장음) · _music.wav(음악)을 저장할 폴더를 고르세요. "
+        + "원본과 같은 길이에 타임코드가 기록되어 다빈치에서 타임코드로 맞출 수 있습니다."
+    if project.hasWorkRange {
+        msg += "\n사용 구간(\(project.timecode(project.workRange.lowerBound))–\(project.timecode(project.workRange.upperBound)))과 앞뒤 0.5초만 분리하고 나머지는 무음입니다."
+    }
+    p.message = msg
+    if p.runModal() == .OK, let url = p.url { app.exportAudio(to: url) }
 }
 
 // MARK: editor
@@ -315,8 +346,8 @@ struct StatusBar: View {
                     if job.total > 0 {
                         Text("\(job.done.formatted()) / \(job.total.formatted()) \(job.unit)").monospacedDigit().foregroundStyle(.secondary)
                     }
-                    if let r = job.rate {
-                        Text(String(format: "%.1f fps", r)).monospacedDigit().foregroundStyle(.secondary)
+                    if let r = job.rateText {
+                        Text(r).monospacedDigit().foregroundStyle(.secondary)
                     }
                     if let eta = job.etaSeconds {
                         Text("남은 시간 약 \(formatDuration(eta))").monospacedDigit().foregroundStyle(.secondary)
@@ -334,6 +365,13 @@ struct StatusBar: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.bar)
     }
+}
+
+/// Media time as m:ss.s (e.g. 2:05.3).
+func formatClock(_ s: Double) -> String {
+    let t = max(0, s)
+    let m = Int(t) / 60
+    return String(format: "%d:%04.1f", m, t - Double(m * 60))
 }
 
 func formatDuration(_ s: Double) -> String {

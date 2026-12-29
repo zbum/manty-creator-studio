@@ -54,6 +54,8 @@
 
 마스크는 `masks/obj_N/block_XXXXX.npz`(비트팩)로 기록되며, 앱은 미리보기 시 해당 파일을 직접 읽어 Metal 텍스처로 올린다(Phase 2에서 Swift 측 리더 구현).
 
+**오디오 분리**: `export_audio {out_dir, base?, overwrite?, work_range?}`는 추적과 무관하게 클립의 첫 오디오 스트림을 BandIt Plus(DnR) 모델로 음성/현장음/음악으로 나눠 `<base>_{speech,effects,music}.wav`를 쓴다(`audio.py`). ffmpeg 디코드(44.1 kHz) → 6초 청크·50% 겹침 overlap-add(스트리밍) → 스템별 ffmpeg가 원본 샘플레이트로 되돌려 32-bit float WAV + BWF `time_reference`(원본 시작 타임코드, drop-frame 포함)로 기록한다. 사용 구간(±0.5초) 밖은 무음, 모델에는 앞뒤 3초 문맥을 더 넣는다. 기존 파일은 `overwrite` 없이는 `exists` 코드로 거부. 모델은 첫 사용 때 로드해 엔진 프로세스에 유지한다.
+
 ## 3. 데이터 흐름
 
 1. **불러오기**: `ffprobe`로 해상도·프레임레이트(VFR 여부)·색공간·HDR·회전·오디오 확인. 프레임 수는 컨테이너 값이 아니라 실제 디코드 수를 쓴다.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,11 @@ DETECTOR_BIN = Path.home() / ".cache/mantyblur/bin/detect_faces"
 
 
 def face_detector() -> Path:
-    """Compile the detector once (and again whenever its source changes)."""
+    """The detector binary. A packaged app ships it prebuilt (``MANTYBLUR_FACE_DETECTOR``);
+    from a checkout it is compiled once (and again whenever its source changes)."""
+    prebuilt = os.environ.get("MANTYBLUR_FACE_DETECTOR")
+    if prebuilt:
+        return Path(prebuilt)
     if not DETECTOR_BIN.exists() or DETECTOR_BIN.stat().st_mtime < DETECTOR_SRC.stat().st_mtime:
         DETECTOR_BIN.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["swiftc", "-O", str(DETECTOR_SRC), "-o", str(DETECTOR_BIN)], check=True,

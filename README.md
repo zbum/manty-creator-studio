@@ -25,14 +25,26 @@ mkdir -p ~/.cache/mantyblur/checkpoints && cd ~/.cache/mantyblur/checkpoints
 for m in tiny small base_plus large; do
   curl -fLO https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_$m.pt
 done
+
+# (오디오 분리용) BandIt Plus 음성/음악/효과음 분리 모델, 149 MB — 엔진이 SHA-256을 검사한다
+curl -fLo bandit_plus_dnr_sdr_11.47.chpt \
+  https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.3/model_bandit_plus_dnr_sdr_11.47.chpt
+shasum -a 256 bandit_plus_dnr_sdr_11.47.chpt
+# c48284779f7d1258a6527d3aaa18a532d45c1f506e2dcc25d5ab179a8c5e2573
 ```
 
 ## 테스트 앱 (사람 지정 → 추적 → 렌더 → 결과 확인)
 
 ```bash
-app/scripts/build_app.sh            # → app/build/MantyBlur.app (엔진 경로가 번들에 기록됨)
-open app/build/MantyBlur.app        # 또는: open -a "$PWD/app/build/MantyBlur.app" ~/Movies/clip.MOV
+make install        # 엔진 내장 앱을 만들어 /Applications/MantyBlur.app 에 설치 (약 0.9 GB)
+make run            # 설치된 앱 실행
+make help           # 전체 타깃 (app, package, uninstall, test, clean …)
 ```
+
+- `make package` / `make install`: 독립 실행형 Python + torch·SAM2·엔진 코드를 `Contents/Resources/engine/`에 넣는다(`uv.lock`과 같은 버전). 저장소가 없어도 동작한다. `INSTALL_DIR=~/Applications make install`로 설치 위치 변경.
+- `make app`: 개발용. 번들에 이 저장소의 `engine/` 경로를 기록하므로 엔진 코드를 고치면 재빌드 없이 반영된다.
+- 번들에 들어가지 않는 것: **ffmpeg/ffprobe**(Homebrew)와 **모델 가중치**(`~/.cache/mantyblur/checkpoints/`). `make check`가 빠진 것을 알려준다.
+- Xcode: `xed app`으로 `Package.swift`를 열고 ⌘R. Debug 빌드는 소스 위치 기준으로 `engine/`을 찾는다.
 
 1. **영상 열기**(또는 창에 끌어다 놓기). 첫 실행 시 분석 프레임을 만든다(4K60 168초 ≈ 30초). 캐시: `~/Library/Caches/MantyBlur/projects/`.
 2. (선택) **사용 구간**: 편집에 쓸 부분만 지정하면 추적·확인 시간이 줄어든다. 시작 프레임에서 **I**, 끝 프레임에서 **O**(또는 하단 `[` `]` 버튼, ⓧ = 해제). 새 인물의 추적 범위·보정 범위·확인 필요/못 찾음/미분석 검사가 이 구간 안으로 제한되고, 출력은 원본 전체 길이를 유지하되 구간 밖에는 효과를 넣지 않는다(매트는 검정).
@@ -46,7 +58,11 @@ open app/build/MantyBlur.app        # 또는: open -a "$PWD/app/build/MantyBlur.
    - **렌더…** → 모자이크/블러를 입힌 영상. `.mov` 권장(타임코드·GoPro 텔레메트리 유지). 원본과 같은 길이·타임코드라 편집 프로그램에서 원본 클립 대신 교체할 수 있다.
    - **매트 내보내기…** → 가릴 영역만 흑백(흰색 = 가림, 회색 = 부드러운 가장자리) ProRes 422 `.mov`. 원본과 같은 해상도·회전·프레임 수·타임코드. 다빈치에서 원본 클립의 매트로 붙이고 그 매트를 키로 쓰는 노드에 모자이크/블러를 걸면 원본을 재인코딩하지 않고 강도를 다빈치에서 조절할 수 있다. 4K 5,654프레임 ≈ 40초, 0.5 GB(실측). 원본에서는 타임코드만 가져오고 위치·GoPro 텔레메트리(GPS)는 넣지 않는다. 가변 프레임레이트(VFR) 영상은 프레임이 어긋날 수 있어 매트를 거부한다(렌더는 가능).
    - 확인 창에서 "그래도 진행"은 그 창에 보인 구간 목록만 승인한다. 이후 사용 구간이나 추적 결과가 바뀌면 엔진이 거부하고 앱이 다시 묻는다.
-7. **결과 재생**: 결과 영상 재생, **원본과 비교**(같은 시점 전환), **이 지점 보정하기**(편집 화면 같은 프레임으로 이동).
+7. **오디오 분리 내보내기…** (인물 추적 없이도 가능) → 폴더를 고르면 `<클립>_speech.wav`(음성) · `_effects.wav`(현장음) · `_music.wav`(음악) 3개를 만든다. 로컬 AI(BandIt Plus, MPS)로 실시간의 약 4배 속도(188초 클립 ≈ 44초, M5 Pro 실측).
+   - 32-bit float WAV, 원본과 같은 샘플레이트·샘플 수, **BWF 타임코드**(원본 시작 타임코드) 기록 → 다빈치에서 원본 클립과 함께 선택해 **오디오 자동 싱크 → 타임코드 기준**으로 붙인 뒤 Fairlight에서 음악 트랙을 끄고 음성·현장음 크기를 조절한다. 원본에서는 타임코드만 가져온다(GPS 등 미포함).
+   - 사용 구간이 있으면 그 구간과 앞뒤 0.5초만 분리하고 나머지는 무음.
+   - 음악 분리는 완벽하지 않다(정답 있는 혼합에서 음악 27~31 dB 감소, `docs/audio-separation-poc.md`). YouTube 저작권 검사 통과를 보장하지 않으며, 음악이 없는 클립에서도 현장음 일부가 음악 트랙으로 갈 수 있으니 끄기 전에 들어 볼 것.
+8. **결과 재생**: 결과 영상 재생, **원본과 비교**(같은 시점 전환), **이 지점 보정하기**(편집 화면 같은 프레임으로 이동).
 
 엔진은 앱이 자식 프로세스로 띄우는 `engine/.venv/bin/python -m mantyblur_engine.server`(stdin/stdout JSON-lines, 네트워크 없음)이다.
 
@@ -86,11 +102,14 @@ QUICK=1 engine/scripts/bench_matrix.sh ~/Movies/clip.MOV  # fp16 4개 모델만
 ## 테스트
 
 ```bash
+make test                                          # 아래 두 가지를 함께 실행
 cd engine && .venv/bin/python -m pytest -q        # 엔진 + JSON-lines 서버 프로토콜
 cd app && swift test                               # 앱 로직 + 실제 엔진과의 통합 (SAM 모델 불필요)
 # 실제 영상·SAM 모델로 앱 전체 흐름(얼굴 선택→미리보기→추적→렌더) + 화면 스냅샷:
 MANTYBLUR_E2E_VIDEO=~/Movies/clip.MOV MANTYBLUR_E2E_FRAME=300 swift test --filter EndToEndTests
 #   스냅샷: $TMPDIR/mantyblur-e2e/*.png  (환경변수 없으면 이 테스트는 skip)
+# 오디오 분리(실제 BandIt 모델): MANTYBLUR_E2E_VIDEO + MANTYBLUR_E2E_REVIEW_PROJECTS(+ MANTYBLUR_E2E_RANGE=lo-hi)
+#   swift test --filter EndToEndTests/testAudioStemExport
 ```
 
 ## 진단/벤치마크 스크립트 (`engine/scripts/`)
@@ -105,6 +124,18 @@ MANTYBLUR_E2E_VIDEO=~/Movies/clip.MOV MANTYBLUR_E2E_FRAME=300 swift test --filte
 | `profile_track.py` | 추적 루프 cProfile |
 
 ## Changelog
+
+### 2026-12-29 — 패키징 (feature/audio-stem-export)
+- **`Makefile`**(루트): `install`(엔진 내장 앱 → `/Applications`), `package`, `app`(개발용), `run`, `uninstall`, `check`, `test`, `clean`, `icon`.
+- **엔진 내장 번들**: `app/scripts/build_app.sh --embed`가 uv의 python-build-standalone 인터프리터와 잠금 파일 버전의 패키지, 미리 컴파일한 얼굴 검출기(`bin/detect_faces`)를 `Contents/Resources/engine/`에 넣고 바이트코드를 미리 만든다(실행 중 번들에 쓰지 않음, 서명 유지). 약 0.9 GB, 빌드 약 30초(uv 캐시 사용 시).
+- **앱**: 번들 안 엔진을 자동으로 찾음, Xcode 실행 시 소스 위치 기준으로 `engine/` 탐색, Xcode의 Metal API 검증 환경 변수를 엔진에 넘기지 않음(MPS attention이 SIGABRT로 죽던 문제), 엔진 로그에 시각·작업 시작·실패·엔진 종료 코드 기록 및 긴 줄 줄바꿈.
+- **알려진 제한**: ad-hoc 서명만 해서 이 Mac 전용(다른 Mac 배포에는 Developer ID 서명·공증 필요), ffmpeg와 모델 가중치는 별도 설치.
+
+### 2026-12-28 — feature/audio-stem-export
+- **오디오 분리 내보내기**: 클립 소리를 음성·현장음·음악 WAV 3개로 분리(BandIt Plus DnR, 로컬 MPS, 실시간의 약 4배). 원본과 같은 샘플레이트·길이, BWF 타임코드 기록으로 다빈치 무료판에서 타임코드 싱크 후 음악 끄기·음성 강조. 사용 구간(±0.5초)만 분리, 나머지는 무음. 인물 추적 불필요.
+- **엔진**: `export_audio` 명령(`out_dir`, `base`, `overwrite`, 오류 코드 `exists`/`no_audio`/`model_missing`/`range_changed`), 스트리밍 overlap-add(메모리 일정), 부분 파일은 실패·취소 시 삭제. BandIt 추론 코드를 `mantyblur_engine/bandit/`에 포함(Apache-2.0/MIT 고지 유지, torchaudio·librosa 의존 제거, 원본 구현과 출력 비트 단위 일치 확인). 체크포인트는 SHA-256 검사, `weights_only` 로드.
+- **앱**: 사이드바 "오디오" 섹션, 폴더 선택, 덮어쓰기 확인, 완료 시 평균 음량·다빈치 안내, 진행률을 "실시간의 N배"로 표시.
+- **알려진 제한**: 음악 잔여(27~31 dB 감소)·현장음 일부가 음악으로 분류될 수 있음, 노래(가사)·공연 현장 미평가, 노이즈 제거(DeepFilterNet 등)·음성 강조 믹스 자동 출력은 후속. 모델 가중치 학습 데이터 라이선스는 배포 전 확인 필요. 다빈치의 BWF 타임코드 싱크는 실제 다빈치에서 미검증.
 
 ### 2026-12-28 — feature/app-icon
 - **앱 아이콘**: MantyCue와 같은 어두운 라운드 타일 위에 모자이크 처리된 얼굴, 노란 추적 브래킷, 빨간 점. `app/scripts/make-icon.sh`로 `app/Resources/AppIcon.icns` 재생성, `build_app.sh`가 번들에 포함(`CFBundleIconFile`).
