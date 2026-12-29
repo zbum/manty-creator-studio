@@ -58,7 +58,7 @@ final class EngineClient {
     var isRunning: Bool { process?.isRunning ?? false }
 
     /// Python inside an engine directory: the checkout's uv `.venv`, or the standalone Python
-    /// that `make package` embeds in `MantyBlur.app/Contents/Resources/engine/`.
+    /// that `make package` embeds in `Manty Creator Studio.app/Contents/Resources/engine/`.
     nonisolated static func python(in engineDir: URL) -> URL? {
         [".venv/bin/python", "python/bin/python3"].map { engineDir.appendingPathComponent($0) }
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
@@ -79,7 +79,7 @@ final class EngineClient {
         if let r = Bundle.main.resourceURL { candidates.append(r.appendingPathComponent("engine")) }
         var starts = [Bundle.main.executableURL].compactMap { $0 } + extra
         #if DEBUG
-        starts.append(URL(fileURLWithPath: #filePath))  // .../app/Sources/MantyBlur/EngineClient.swift
+        starts.append(URL(fileURLWithPath: #filePath))  // .../app/Sources/MantyCreatorStudio/EngineClient.swift
         #endif
         for start in starts {
             var dir: URL? = start.deletingLastPathComponent()

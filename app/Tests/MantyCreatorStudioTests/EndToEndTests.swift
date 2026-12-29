@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 
-@testable import MantyBlur
+@testable import MantyCreatorStudio
 
 /// Full app flow on a real clip with the real SAM model, driving the same AppModel the UI uses
 /// and snapshotting the real ContentView after each step (offscreen window, no screen access).
@@ -279,6 +279,7 @@ final class EndToEndTests: XCTestCase {
             try await waitUntil(30, "range cleared") { !model.busy }
         }
 
+        model.tool = .audio
         model.exportAudio(to: outDir)
         try await waitUntil(5, "audio started") { model.busy }
         try await snapshot("1_audio_running")

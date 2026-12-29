@@ -6,27 +6,25 @@ struct ContentView: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
-        NavigationSplitView {
-            Sidebar().navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
-        } detail: {
-            VStack(spacing: 0) {
-                if app.project == nil {
-                    EmptyState()
-                } else {
-                    Picker("", selection: $app.mode) {
-                        ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260).padding(8)
-                    .disabled(app.lastOutput == nil)
-                    if app.mode == .edit { Editor() } else { ResultView() }
-                }
-                StatusBar()
+        VStack(spacing: 0) {
+            switch app.tool {
+            case .mosaic: MosaicWorkspace()
+            case .audio: AudioWorkspace()
+            case .subtitles, .prompter, .routeMap: PlannedToolView(tool: app.tool)
             }
+            Divider()
+            StatusBar()
         }
+        .toolbar {
+            ToolbarItem(placement: .principal) { ToolPicker() }
+        }
+        .navigationTitle("Manty Creator Studio")
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let p = providers.first else { return false }
             _ = p.loadObject(ofClass: URL.self) { url, _ in
-                if let url { DispatchQueue.main.async { app.openVideo(url) } }
+                if let url {
+                    DispatchQueue.main.async { app.openVideo(url) }
+                }
             }
             return true
         }
@@ -55,6 +53,30 @@ struct ContentView: View {
         } message: { dir in
             Text("\(dir.lastPathComponent) 폴더에 같은 이름의 파일이 있습니다:\n"
                  + app.audioStemURLs(in: dir).map(\.lastPathComponent).joined(separator: "\n") + "\n\n새로 분리한 파일로 바꿀까요?")
+        }
+    }
+}
+
+/// Auto mosaic: pick people, track, review, render or export a matte.
+struct MosaicWorkspace: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        NavigationSplitView {
+            Sidebar().navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
+        } detail: {
+            VStack(spacing: 0) {
+                if app.project == nil {
+                    EmptyState()
+                } else {
+                    Picker("", selection: $app.mode) {
+                        ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 260).padding(8)
+                    .disabled(app.lastOutput == nil)
+                    if app.mode == .edit { Editor() } else { ResultView() }
+                }
+            }
         }
     }
 }

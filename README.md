@@ -1,9 +1,18 @@
-# MantyBlur
+# Manty Creator Studio
 
-AI 기반 영상 자동 모자이크 macOS 앱. Meta **SAM 2.1**로 사용자가 지정한 특정 인물만 추적해 모자이크/블러를 적용한다. 모든 분석은 로컬(Apple Silicon, MPS)에서 수행하며 영상·얼굴 정보를 외부로 전송하지 않는다.
+여행 유튜버를 위한 macOS 제작 도구 모음 (구 MantyBlur). 모든 영상·음성 분석은 로컬(Apple Silicon, MPS)에서 수행하며 영상·얼굴·음성 정보를 외부로 전송하지 않는다.
 
-현재 단계: **Phase 1 — 기술 검증** (`engine/` Python PoC) + 검증용 **테스트 앱**(`app/`, SwiftUI). 정식 앱 UI는 Phase 2에서 다듬는다.
+| 도구 (⌘1–⌘5) | 상태 |
+|---|---|
+| **모자이크** — Meta SAM 2.1로 지정한 인물만 추적해 모자이크/블러, 렌더 또는 다빈치용 매트 | 사용 가능 |
+| **오디오** — 음성·현장음·음악 분리(BandIt), 배경음악 제거·음성 강조용 WAV | 사용 가능 (음성 강조 믹스 자동 출력은 2단계) |
+| **자막** — 분리한 음성을 로컬 음성 인식으로 받아써 SRT | 2단계 예정 |
+| **프롬프터** — MantyCue의 Mac 기능(대본 프롬프터 + 4K 녹화) | 3단계 예정 |
+| **동선 지도** — 여행 경로 애니메이션 지도 영상(MapKit, 로컬 렌더) | 4단계 예정 |
 
+저장소·엔진 패키지 이름(`mantyblur`, `mantyblur_engine`)과 캐시 경로(`~/Library/Caches/MantyBlur`, `~/.cache/mantyblur`)는 기존 분석 결과를 그대로 쓰기 위해 아직 바꾸지 않았다.
+
+- 도구 구성·단계 계획: [docs/creator-studio-plan.md](docs/creator-studio-plan.md)
 - 아키텍처: [docs/architecture.md](docs/architecture.md)
 - 단계별 계획: [docs/roadmap.md](docs/roadmap.md)
 - Phase 1 검증 결과: [docs/phase1-report.md](docs/phase1-report.md)
@@ -33,10 +42,10 @@ shasum -a 256 bandit_plus_dnr_sdr_11.47.chpt
 # c48284779f7d1258a6527d3aaa18a532d45c1f506e2dcc25d5ab179a8c5e2573
 ```
 
-## 테스트 앱 (사람 지정 → 추적 → 렌더 → 결과 확인)
+## 앱 빌드·설치
 
 ```bash
-make install        # 엔진 내장 앱을 만들어 /Applications/MantyBlur.app 에 설치 (약 0.9 GB)
+make install        # 엔진 내장 앱을 만들어 "/Applications/Manty Creator Studio.app" 에 설치 (약 0.9 GB)
 make run            # 설치된 앱 실행
 make help           # 전체 타깃 (app, package, uninstall, test, clean …)
 ```
@@ -124,6 +133,11 @@ MANTYBLUR_E2E_VIDEO=~/Movies/clip.MOV MANTYBLUR_E2E_FRAME=300 swift test --filte
 | `profile_track.py` | 추적 루프 cProfile |
 
 ## Changelog
+
+### 2026-12-29 — feature/creator-studio-shell
+- **이름 변경**: MantyBlur → **Manty Creator Studio** (`Manty Creator Studio.app`, 번들 ID `dev.manty.creatorstudio`, Swift 모듈 `MantyCreatorStudio`).
+- **통합 셸**: 창 툴바의 도구 전환(모자이크·오디오·자막·프롬프터·동선 지도, 도구 메뉴 ⌘1–⌘5). 모자이크는 기존 화면, 오디오는 별도 화면(열린 영상, 분리 내보내기, 출력 파일 설명, 다빈치 순서)으로 분리. 자막·프롬프터·동선 지도는 "아직 만들지 않은 도구"와 예정 기능만 표시. 영상을 끌어다 놓으면 클립 도구가 아닐 때 모자이크로 전환. 엔진 로그는 모든 클립 도구에서 공유.
+- **알려진 제한**: 이전 이름으로 설치한 `/Applications/MantyBlur.app`은 자동으로 지우지 않음. 내부 이름·캐시 경로는 유지.
 
 ### 2026-12-29 — 패키징 (feature/audio-stem-export)
 - **`Makefile`**(루트): `install`(엔진 내장 앱 → `/Applications`), `package`, `app`(개발용), `run`, `uninstall`, `check`, `test`, `clean`, `icon`.

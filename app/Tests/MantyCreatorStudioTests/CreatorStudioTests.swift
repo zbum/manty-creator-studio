@@ -1,7 +1,14 @@
 import Foundation
 import XCTest
 
-@testable import MantyBlur
+@testable import MantyCreatorStudio
+
+final class ToolTests: XCTestCase {
+    func testClipToolsAndShortcutsOrder() {
+        XCTAssertEqual(AppModel.Tool.allCases, [.mosaic, .audio, .subtitles, .prompter, .routeMap])
+        XCTAssertEqual(AppModel.Tool.allCases.filter(\.usesClip), [.mosaic, .audio, .subtitles])
+    }
+}
 
 final class ProtocolTests: XCTestCase {
     func testEngineEnvironmentDropsXcodeMetalValidation() {

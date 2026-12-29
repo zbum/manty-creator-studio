@@ -1,4 +1,6 @@
-# MantyBlur 아키텍처 (제안)
+# 모자이크 엔진 아키텍처 (구 MantyBlur, 제안)
+
+> 2026-12-29: 앱 이름이 **Manty Creator Studio**로 바뀌었다(Swift 모듈 `app/Sources/MantyCreatorStudio`). 이 문서의 모자이크 엔진 구조는 그대로이며, 도구 구성과 단계는 [creator-studio-plan.md](creator-studio-plan.md)를 본다.
 
 > 상태: Phase 1 기술 검증 결과를 반영한 제안안. Phase 2 착수 시 IPC·내보내기 경로를 최종 확정한다.
 > stdio JSON-lines 서버(`engine/src/mantyblur_engine/server/`)와 이를 쓰는 테스트 앱(`app/`, SPM 패키지)은 구현됨(phase1-report §6.4).

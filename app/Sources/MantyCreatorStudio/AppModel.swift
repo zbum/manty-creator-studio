@@ -7,6 +7,22 @@ final class AppModel: ObservableObject {
     enum EngineState: Equatable { case starting, ready(device: String), failed(String) }
     enum Mode: String, CaseIterable, Identifiable { case edit = "선택·검토", result = "결과 재생"; var id: String { rawValue } }
 
+    /// The studio's tools (window toolbar). Mosaic, audio and subtitles work on the opened clip.
+    enum Tool: String, CaseIterable, Identifiable {
+        case mosaic = "모자이크", audio = "오디오", subtitles = "자막", prompter = "프롬프터", routeMap = "동선 지도"
+        var id: String { rawValue }
+        var symbol: String {
+            switch self {
+            case .mosaic: "person.crop.rectangle"
+            case .audio: "waveform"
+            case .subtitles: "captions.bubble"
+            case .prompter: "text.viewfinder"
+            case .routeMap: "map"
+            }
+        }
+        var usesClip: Bool { [.mosaic, .audio, .subtitles].contains(self) }
+    }
+
     struct Job: Equatable {
         var label: String
         var fraction: Double?
@@ -134,6 +150,10 @@ final class AppModel: ObservableObject {
     }
 
     // viewer
+    @Published var tool: Tool = .mosaic {
+        // Frame playback and the result player live in the mosaic tool; don't keep them running unseen.
+        didSet { if tool != .mosaic { stopPlaying(); resultPlayer?.pause() } }
+    }
     @Published var mode: Mode = .edit
     @Published private(set) var frame = 0
     @Published var frameImage: NSImage?
@@ -258,6 +278,7 @@ final class AppModel: ObservableObject {
     // MARK: project
 
     func openVideo(_ url: URL) {
+        if !tool.usesClip { tool = .mosaic }
         stopPlaying()
         guard beginJob("분석 프레임 준비") else { return }
         Task {
