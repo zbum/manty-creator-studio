@@ -11,14 +11,12 @@ struct ToolPicker: View {
                 .help("작업 순서 (⌘0)")
                 .buttonStyle(.bordered)
                 .tint(app.tool == .home ? .accentColor : nil)
+            // one segmented group per stage, in work order; the stage names live on the home screen
             ForEach(AppModel.Stage.allCases) { stage in
-                HStack(spacing: 4) {
-                    Text(stage.title).font(.caption).foregroundStyle(.secondary).fixedSize()
-                    group(AppModel.Tool.allCases.filter { $0.stage == stage })
-                }
+                group(AppModel.Tool.allCases.filter { $0.stage == stage })
+                    .help("\(stage.title.dropFirst(2)) (⌘0–⌘6)")
             }
         }
-        .help("작업 도구 전환 (⌘0–⌘6)")
     }
 
     private func group(_ tools: [AppModel.Tool]) -> some View {
