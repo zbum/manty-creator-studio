@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 
-@testable import MantyBlur
+@testable import MantyCreatorStudio
 
 /// Full app flow on a real clip with the real SAM model, driving the same AppModel the UI uses
 /// and snapshotting the real ContentView after each step (offscreen window, no screen access).
@@ -279,6 +279,7 @@ final class EndToEndTests: XCTestCase {
             try await waitUntil(30, "range cleared") { !model.busy }
         }
 
+        model.tool = .audio
         model.exportAudio(to: outDir)
         try await waitUntil(5, "audio started") { model.busy }
         try await snapshot("1_audio_running")
@@ -305,6 +306,66 @@ final class EndToEndTests: XCTestCase {
             XCTAssertEqual(wav["sample_rate"], source["sample_rate"])
             XCTAssertNotNil(wav["time_reference"], "BWF timecode missing in \(url.lastPathComponent)")
         }
+        model.stopEngine()
+    }
+
+    /// Replacing the clip's sound in a new .mov: video copied, same length, PCM audio, timecode kept.
+    func testRemixVideo() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let videoPath = env["MANTYBLUR_E2E_VIDEO"], let projects = env["MANTYBLUR_E2E_REVIEW_PROJECTS"] else {
+            throw XCTSkip("set MANTYBLUR_E2E_VIDEO and MANTYBLUR_E2E_REVIEW_PROJECTS")
+        }
+        outDir = URL(fileURLWithPath: env["MANTYBLUR_E2E_OUT"] ?? NSTemporaryDirectory()).appendingPathComponent("mantyblur-e2e-remix")
+        try? FileManager.default.removeItem(at: outDir)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let engineDir = try XCTUnwrap(EngineClient.findEngineDir(searchingUpFrom: [URL(fileURLWithPath: #filePath)]))
+        setenv("MANTYBLUR_ENGINE_DIR", engineDir.path, 1)
+        setenv("MANTYBLUR_PROJECTS_DIR", projects, 1)
+
+        let model = AppModel()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900), styleMask: [.titled, .resizable],
+                          backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: ContentView().environmentObject(model))
+        model.startEngine()
+        try await waitUntil(60, "engine ready") { if case .ready = model.engineState { return true }; return false }
+        model.openVideo(URL(fileURLWithPath: videoPath))
+        try await waitUntil(600, "video opened") { model.project != nil && !model.busy }
+        model.tool = .audio
+        // separate once, then play: the video follows the mixed sound
+        model.loadSound(separate: true)
+        try await waitUntil(5, "analysis started") { model.busy }
+        try await waitUntil(1800, "analysis finished") { !model.busy && model.soundAnalysis != nil }
+        let analysis = try XCTUnwrap(model.soundAnalysis)
+        XCTAssertEqual(analysis.sampleRate, 48000)
+        try await waitUntil(60, "waveforms") { model.mixer.waveforms.count == 4 }
+        model.mixer.play(from: 10)
+        try await waitUntil(5, "sound started") { model.mixer.soundPosition() != nil }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        XCTAssertTrue(model.mixer.isPlaying)
+        // the sound actually rendered vs the picture (both on the video timeline)
+        let heard = try XCTUnwrap(model.mixer.soundPosition()), seen = model.mixer.videoPosition()
+        XCTAssertEqual(heard, 12, accuracy: 0.3)  // 2 s after the sound started at 10
+        XCTAssertEqual(seen, heard, accuracy: 0.1, "video \(seen) vs sound \(heard), output latency \(model.mixer.outputLatency)")
+        // scrubbing pauses, and playing resumes where it was let go
+        model.mixer.scrub(30); model.mixer.scrub(40)
+        XCTAssertFalse(model.mixer.isPlaying)
+        model.mixer.endScrub()
+        XCTAssertTrue(model.mixer.isPlaying)
+        XCTAssertEqual(model.mixer.time, 40, accuracy: 0.05)
+        try await snapshot("0_sound_editor")
+        model.mixer.stop()
+
+        let out = outDir.appendingPathComponent("clip_음악제거.mov")
+        model.remixAudio(to: out)
+        try await waitUntil(5, "remix started") { model.busy }
+        try await snapshot("1_remix_running")
+        try await waitUntil(1800, "remix finished") { !model.busy }
+        XCTAssertNil(model.alertMessage)
+        XCTAssertTrue(try XCTUnwrap(model.infoMessage).contains("clip_음악제거.mov"))
+        XCTAssertEqual(model.revealTargets.map { $0.resolvingSymlinksInPath() }, [out.resolvingSymlinksInPath()])
+        let src = try probeAudio(URL(fileURLWithPath: videoPath)), mixed = try probeAudio(out)
+        XCTAssertEqual(mixed["sample_rate"], src["sample_rate"])
+        XCTAssertEqual(mixed["duration_ts"], src["duration_ts"])
         model.stopEngine()
     }
 

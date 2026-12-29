@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build MantyBlur.app from the Swift package.
-#   app/scripts/build_app.sh            -> app/build/MantyBlur.app, using this checkout's engine/
+# Build "Manty Creator Studio.app" from the Swift package.
+#   app/scripts/build_app.sh            -> app/build/Manty Creator Studio.app, using this checkout's engine/
 #                                          (records its absolute path as MBEngineDir)
-#   app/scripts/build_app.sh --embed    -> app/build/MantyBlur.app with the engine inside
+#   app/scripts/build_app.sh --embed    -> app/build/Manty Creator Studio.app with the engine inside
 #                                          (standalone Python + packages in Contents/Resources/engine;
 #                                          works without the checkout; ~1 GB)
 # Either way the engine must be set up first:  cd engine && SAM2_BUILD_CUDA=0 uv sync
@@ -21,13 +21,14 @@ VENV_PY="$ENGINE_DIR/.venv/bin/python"
 [[ -x "$VENV_PY" ]] || { echo "engine venv missing: run 'cd engine && SAM2_BUILD_CUDA=0 uv sync'" >&2; exit 1; }
 
 cd "$APP_DIR"
-swift build -c release --product MantyBlur
-BIN="$(swift build -c release --show-bin-path)/MantyBlur"
+EXE=MantyCreatorStudio
+swift build -c release --product "$EXE"
+BIN="$(swift build -c release --show-bin-path)/$EXE"
 
-OUT="$APP_DIR/build/MantyBlur.app"
-rm -rf "$OUT"
+OUT="$APP_DIR/build/Manty Creator Studio.app"
+rm -rf "$OUT" "$APP_DIR/build/MantyBlur.app"   # also the bundle from before the rename
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
-cp "$BIN" "$OUT/Contents/MacOS/MantyBlur"
+cp "$BIN" "$OUT/Contents/MacOS/$EXE"
 cp "$APP_DIR/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"   # regenerate: app/scripts/make-icon.sh
 
 ENGINE_KEY="  <key>MBEngineDir</key><string>${ENGINE_DIR}</string>"
@@ -71,11 +72,11 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>MantyBlur</string>
-  <key>CFBundleDisplayName</key><string>MantyBlur</string>
-  <key>CFBundleIdentifier</key><string>dev.mantyblur.testapp</string>
+  <key>CFBundleName</key><string>Manty Creator Studio</string>
+  <key>CFBundleDisplayName</key><string>Manty Creator Studio</string>
+  <key>CFBundleIdentifier</key><string>dev.manty.creatorstudio</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleExecutable</key><string>MantyBlur</string>
+  <key>CFBundleExecutable</key><string>${EXE}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -87,7 +88,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
     <key>CFBundleTypeName</key><string>Movie</string>
     <key>CFBundleTypeRole</key><string>Viewer</string>
     <key>LSHandlerRank</key><string>Alternate</string>
-    <key>LSItemContentTypes</key><array><string>public.movie</string></array>
+    <key>LSItemContentTypes</key><array><string>public.movie</string><string>public.audio</string></array>
   </dict></array>
 ${ENGINE_KEY}
 </dict>

@@ -6,27 +6,32 @@ struct ContentView: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
-        NavigationSplitView {
-            Sidebar().navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
-        } detail: {
-            VStack(spacing: 0) {
-                if app.project == nil {
-                    EmptyState()
-                } else {
-                    Picker("", selection: $app.mode) {
-                        ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260).padding(8)
-                    .disabled(app.lastOutput == nil)
-                    if app.mode == .edit { Editor() } else { ResultView() }
+        VStack(spacing: 0) {
+            switch app.tool {
+            case .mosaic: MosaicWorkspace()
+            case .audio: AudioWorkspace()
+            case .subtitles, .prompter, .routeMap: PlannedToolView(tool: app.tool)
+            }
+            Divider()
+            StatusBar()
+        }
+        .toolbar {
+            // one item: two separate ones (centre + right) overlapped in a narrow window
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 18) {
+                    ToolPicker()
+                    Divider().frame(height: 18)
+                    OpenedFileBadge()
                 }
-                StatusBar()
             }
         }
+        .navigationTitle("Manty Creator Studio")
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let p = providers.first else { return false }
             _ = p.loadObject(ofClass: URL.self) { url, _ in
-                if let url { DispatchQueue.main.async { app.openVideo(url) } }
+                if let url {
+                    DispatchQueue.main.async { app.openMedia(url) }
+                }
             }
             return true
         }
@@ -59,12 +64,95 @@ struct ContentView: View {
     }
 }
 
+/// Auto mosaic: pick people, track, review, render or export a matte.
+/// Mosaic, laid out like an editor: the viewer (edit / result) with the inspector on its right,
+/// and the transport and one lane per person below.
+struct MosaicWorkspace: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        if app.project == nil {
+            // no video yet: the inspector stays (model choice, engine log while starting)
+            HSplitView {
+                Group {
+                    if let audio = app.audioFile { VideoOnlyNotice(audio: audio) } else { EmptyState() }
+                }
+                .frame(minWidth: 400)
+                MosaicInspector().frame(minWidth: 240, idealWidth: 270, maxWidth: 320)
+            }
+        } else {
+            HSplitView {
+                VSplitView {
+                    VStack(spacing: 0) {
+                        ViewerHeader()
+                        Divider()
+                        if app.mode == .edit { Editor() } else { ResultView() }
+                    }
+                    .frame(minHeight: 240, idealHeight: 520)
+                    VStack(spacing: 0) {
+                        Transport().padding(.vertical, 6)
+                        Divider()
+                        PersonTimeline()
+                    }
+                    .frame(minHeight: 150, idealHeight: 210)
+                    .disabled(app.mode != .edit)
+                }
+                .frame(minWidth: 560)
+                MosaicInspector().frame(minWidth: 240, idealWidth: 270, maxWidth: 320)
+            }
+        }
+    }
+}
+
+/// Above the viewer: edit / result switch and the clip.
+struct ViewerHeader: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $app.mode) {
+                ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 220)
+            .disabled(app.lastOutput == nil)
+            .help(app.lastOutput == nil ? "렌더하면 결과를 여기서 재생해 볼 수 있습니다" : "편집 화면과 마지막 결과를 오갑니다")
+            Spacer()
+            if let p = app.project {
+                Text("\(Int(p.displaySize.width))×\(Int(p.displaySize.height)) · \(String(format: "%.2f", p.fps)) fps · \(p.timecode(app.frame))")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+}
+
+/// The mosaic tool with an audio-only file open.
+struct VideoOnlyNotice: View {
+    @EnvironmentObject var app: AppModel
+    let audio: AudioFileInfo
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "waveform").font(.system(size: 48)).foregroundStyle(.secondary)
+            Text("모자이크는 영상 파일에서만 사용할 수 있습니다").font(.title3)
+            Text("지금 열린 파일(\(audio.url.lastPathComponent))은 오디오 파일입니다. 오디오·자막 도구에서 쓰거나 영상을 여세요.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            HStack {
+                Button("오디오 도구로") { app.tool = .audio }
+                Button("영상 열기…") { openPanel(app) }.disabled(!engineReady(app) || app.busy)
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct EmptyState: View {
     @EnvironmentObject var app: AppModel
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "film").font(.system(size: 48)).foregroundStyle(.secondary)
-            Text("MP4/MOV 영상을 열거나 이 창에 끌어다 놓으세요").foregroundStyle(.secondary)
+            Text("MP4/MOV 영상(또는 오디오 파일)을 열거나 이 창에 끌어다 놓으세요").foregroundStyle(.secondary)
             Button("영상 열기…") { openPanel(app) }.disabled(!engineReady(app) || app.busy)
             if case .failed(let msg) = app.engineState { Text(msg).foregroundStyle(.red).multilineTextAlignment(.center).padding() }
         }
@@ -76,9 +164,9 @@ struct EmptyState: View {
 
 @MainActor func openPanel(_ app: AppModel) {
     let p = NSOpenPanel()
-    p.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+    p.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .audio]
     p.allowsMultipleSelection = false
-    if p.runModal() == .OK, let url = p.url { app.openVideo(url) }
+    if p.runModal() == .OK, let url = p.url { app.openMedia(url) }
 }
 
 @MainActor func savePanel(_ app: AppModel, kind: AppModel.OutputKind = .video) {
@@ -98,20 +186,40 @@ struct EmptyState: View {
     if p.runModal() == .OK, let url = p.url { app.render(to: url, kind: kind) }
 }
 
+/// Where the clip with its sound replaced goes (.mov for a video, .wav for an audio file).
+@MainActor func remixPanel(_ app: AppModel) {
+    guard let media = app.mediaURL, !app.remixGains.allMuted else { return }
+    let isVideo = app.project != nil
+    let p = NSSavePanel()
+    p.allowedContentTypes = isVideo ? [.quickTimeMovie] : [.wav]
+    p.directoryURL = media.deletingLastPathComponent()
+    p.nameFieldStringValue = media.deletingPathExtension().lastPathComponent + app.remixGains.suffix + (isVideo ? ".mov" : ".wav")
+    p.message = isVideo
+        ? "영상은 그대로 복사하고 소리만 바꾼 새 파일을 저장합니다. 원본은 바뀌지 않습니다."
+        : "소리를 바꾼 새 WAV를 저장합니다. 원본은 바뀌지 않습니다."
+    if p.runModal() == .OK, let url = p.url {
+        if url.standardizedFileURL.resolvingSymlinksInPath() == media.standardizedFileURL.resolvingSymlinksInPath() {
+            app.alertMessage = "원본 파일에는 저장할 수 없습니다. 다른 이름을 고르세요."
+            return
+        }
+        app.remixAudio(to: url)
+    }
+}
+
 /// Folder for the audio stems (three WAVs named after the clip).
 @MainActor func audioPanel(_ app: AppModel) {
-    guard let project = app.project else { return }
+    guard let media = app.mediaURL else { return }
     let p = NSOpenPanel()
     p.canChooseDirectories = true
     p.canChooseFiles = false
     p.canCreateDirectories = true
     p.allowsMultipleSelection = false
-    p.directoryURL = project.video.deletingLastPathComponent()
+    p.directoryURL = media.deletingLastPathComponent()
     p.prompt = "여기에 저장"
-    let base = project.video.deletingPathExtension().lastPathComponent
+    let base = media.deletingPathExtension().lastPathComponent
     var msg = "\(base)_speech.wav(음성) · _effects.wav(현장음) · _music.wav(음악)을 저장할 폴더를 고르세요. "
-        + "원본과 같은 길이에 타임코드가 기록되어 다빈치에서 타임코드로 맞출 수 있습니다."
-    if project.hasWorkRange {
+        + "원본과 같은 길이에 타임코드(없으면 0)가 기록되어 다빈치에서 원본과 맞출 수 있습니다."
+    if let project = app.project, project.hasWorkRange {
         msg += "\n사용 구간(\(project.timecode(project.workRange.lowerBound))–\(project.timecode(project.workRange.upperBound)))과 앞뒤 0.5초만 분리하고 나머지는 무음입니다."
     }
     p.message = msg
@@ -135,10 +243,8 @@ struct Editor: View {
                 Text(w).font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
             }
             FrameCanvas().frame(maxWidth: .infinity, maxHeight: .infinity)
-            TrackTimeline().padding(.horizontal, 10)
-            Transport()
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
         .background(KeyHandler())
     }
 }

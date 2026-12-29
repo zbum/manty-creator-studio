@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -38,12 +39,14 @@ import cv2
 import numpy as np
 
 from .. import device as dev
-from ..audio import (CHECKPOINT, CHECKPOINT_URL, AudioExportError, checkpoint_path, export_stems, load_separator,
-                     probe_audio, stem_paths, video_frame_times)
+from ..audio import (CHECKPOINT, CHECKPOINT_URL, STEMS, AudioExportError, checkpoint_path, export_stems,
+                     load_separator, probe_audio, stem_paths, video_frame_times)
+from .. import stem_cache
+from ..remix import DEFAULT_GAINS_DB, check_not_source, gains_linear, output_suffix, remix
 from ..effects import EffectSettings
 from ..faces import detect_faces
 from ..masks import CONT_VERSION, FrameResult, MaskStore, merge_ranges, segments, subtract_range, update_continuity
-from ..media import EncodeSettings, ExtractCancelled, extract_analysis_frames, probe
+from ..media import FFPROBE, EncodeSettings, ExtractCancelled, extract_analysis_frames, probe
 from ..matte import export_matte
 from ..render import RenderCancelled, render
 from ..tracking import CancelledError, ChunkedTracker, Prompt, build_predictor, predict_frame
@@ -52,8 +55,8 @@ PROTOCOL_VERSION = 1
 DEFAULT_CKPT_DIR = Path.home() / ".cache/mantyblur/checkpoints"
 DEFAULT_PROJECTS_DIR = Path.home() / "Library/Caches/MantyBlur/projects"
 HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte",
-         "export_audio"}
-LIGHT = {"overlay", "status", "faces", "hello"}
+         "export_audio", "remix", "analyze_audio"}
+LIGHT = {"overlay", "status", "faces", "hello", "probe"}
 
 
 class RequestError(Exception):
@@ -121,6 +124,7 @@ class Server:
         self._cancel: set = set()   # subset of _live asked to stop
         self._shutdown = False      # stdin closed: cancel whatever runs, take nothing new
         self._heavy: queue.Queue = queue.Queue()
+        self.stem_root = Path(projects_root) / "_sound"  # separated sound per media file (stem_cache)
         self._light: queue.Queue = queue.Queue()
 
     # ------------------------------------------------------------------ plumbing
@@ -319,6 +323,33 @@ class Server:
 
     def cmd_hello(self, rid, p) -> dict:
         return {"protocol": PROTOCOL_VERSION, "device": str(self.device)}
+
+    def cmd_probe(self, rid, p) -> dict:
+        """What a media file holds, so the app can open a video (``open``) or treat an audio-only
+        file as a sound clip (audio separation and subtitles need no analysis frames)."""
+        path = Path(p["path"]).expanduser().resolve()
+        if not path.is_file():
+            raise RequestError(f"파일이 없습니다: {path}")
+        try:
+            out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format",
+                                  str(path)], check=True, capture_output=True, text=True).stdout
+            data = json.loads(out)
+        except (subprocess.CalledProcessError, ValueError):
+            raise RequestError(f"영상·오디오 파일로 읽을 수 없습니다: {path.name}") from None
+        streams = data.get("streams", [])
+        # cover art in MP3/M4A is a one-picture "video" stream: not a video
+        has_video = any(s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
+                        for s in streams)
+        a = probe_audio(path)
+        if not has_video and a is None:
+            raise RequestError(f"영상·오디오 스트림이 없습니다: {path.name}")
+        try:
+            duration = float(data.get("format", {}).get("duration") or 0)
+        except ValueError:
+            duration = 0.0
+        return {"path": str(path), "has_video": has_video, "has_audio": a is not None, "duration": duration,
+                "sample_rate": a.sample_rate if a else None, "channels": a.channels if a else None,
+                "timecode": a.timecode if a else None}
 
     def cmd_open(self, rid, p) -> dict:
         video = Path(p["video"]).expanduser().resolve()
@@ -590,9 +621,9 @@ class Server:
 
         ``out_dir``: folder; ``base``: file name stem (default: the source's), giving
         ``<base>_speech.wav`` etc. Existing files are only replaced with ``overwrite: true``.
-        Needs no tracked person."""
-        proj = self._need_project()
-        video = self._check_source(proj, p)
+        Needs no tracked person. With ``source`` (an audio-only file, or any media path) no project
+        is needed and the whole file is separated."""
+        proj, video = self._audio_source(p)
         out_dir = Path(p["out_dir"]).expanduser().resolve()
         base = str(p.get("base") or video.stem)
         if (not base or base in (".", "..") or any(c in base for c in "/:\x00")
@@ -606,7 +637,31 @@ class Server:
             raise RequestError("이미 있는 파일: " + ", ".join(existing), code="exists")
         src = probe_audio(video)
         if src is None or src.num_samples <= 0:
-            raise RequestError("이 영상에는 오디오가 없습니다.", code="no_audio")
+            raise RequestError("이 파일에는 오디오가 없습니다.", code="no_audio")
+        separator = self._separator_ready()
+        time_range = self._audio_time_range(proj, video, src)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            st = export_stems(src, separator, paths, time_range, progress=self._progress(rid, "audio"),
+                              overwrite=bool(p.get("overwrite")))
+        except AudioExportError as e:
+            raise RequestError(str(e)) from None
+        return {"paths": {k: str(v) for k, v in paths.items()}, "seconds": round(st.seconds, 1),
+                "speed": round(st.speed, 1), "separated": [round(x, 3) for x in st.separated],
+                "level_db": st.level_db, "sample_rate": st.sample_rate, "num_samples": st.num_samples,
+                "time_reference": st.time_reference, "timecode": src.timecode, "warning": st.warning}
+
+    def _audio_source(self, p) -> tuple[Project | None, Path]:
+        """``source`` (any media file, used whole) or the open project's checked source."""
+        if p.get("source"):
+            path = Path(p["source"]).expanduser().resolve()
+            if not path.is_file():
+                raise RequestError(f"파일이 없습니다: {path}")
+            return None, path
+        proj = self._need_project()
+        return proj, self._check_source(proj, p)
+
+    def _separator_ready(self):
         if self._separator is None:
             if not checkpoint_path(self.ckpt_dir).is_file():
                 raise RequestError(
@@ -616,31 +671,97 @@ class Server:
                 self._separator = load_separator(self.ckpt_dir, self.device)
             except AudioExportError as e:
                 raise RequestError(str(e), code="model_missing") from None
+        return self._separator
+
+    def _audio_time_range(self, proj: Project | None, video: Path, src) -> tuple[float, float] | None:
+        """The work range in seconds of the video timeline (None: the whole file)."""
+        if proj is None:
+            return None
         n = proj.wi["num_frames"]
         lo, hi = self._work_range(proj)
-        time_range = None
-        if (lo, hi) != (0, n - 1):
-            if probe(video).is_vfr:
-                # frame index / fps drifts on variable-rate clips: use the frames' real times
-                times = video_frame_times(video)
-                if len(times) < 2:
-                    raise RequestError("영상 프레임 시간을 읽을 수 없습니다.")
-                t0 = times[min(lo, len(times) - 1)]
-                t1 = times[hi + 1] if hi + 1 < len(times) else times[-1] + (times[-1] - times[-2])
-                time_range = (t0 - src.video_start, t1 - src.video_start)
-            else:
-                fps = float(proj.wi.get("fps") or 0) or float(src.frame_rate)
-                time_range = (lo / fps, (hi + 1) / fps)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if (lo, hi) == (0, n - 1):
+            return None
+        if probe(video).is_vfr:
+            # frame index / fps drifts on variable-rate clips: use the frames' real times
+            times = video_frame_times(video)
+            if len(times) < 2:
+                raise RequestError("영상 프레임 시간을 읽을 수 없습니다.")
+            t0 = times[min(lo, len(times) - 1)]
+            t1 = times[hi + 1] if hi + 1 < len(times) else times[-1] + (times[-1] - times[-2])
+            return (t0 - src.video_start, t1 - src.video_start)
+        fps = float(proj.wi.get("fps") or 0) or float(src.frame_rate)
+        return (lo / fps, (hi + 1) / fps)
+
+    def _media(self, p) -> Path:
+        """``source`` or the open project's video (whole file, no work range)."""
+        if p.get("source"):
+            return self._audio_source(p)[1]
+        return self._check_source(self._need_project(), {})
+
+    def cmd_analyze_audio(self, rid, p) -> dict:
+        """Separate the whole sound of the media (``source`` or the open video) once and keep it
+        (see ``stem_cache``) so the app can play and mix it, and ``remix`` only mixes. Returns the
+        entry: ``stems`` / ``original`` WAV paths, ``sample_rate``, ``num_samples``, ``offset``
+        (seconds of the video timeline at the files' first sample), ``cached``. With
+        ``only_cached: true`` nothing is separated: ``{"cached": false}`` when there is no entry."""
+        media = self._media(p)
+        hit = stem_cache.lookup(self.stem_root, media)
+        if hit:
+            return {**hit, "cached": True}
+        if p.get("only_cached"):
+            return {"cached": False}
+        src = probe_audio(media)
+        if src is None or src.num_samples <= 0:
+            raise RequestError("이 파일에는 오디오가 없습니다.", code="no_audio")
+        separator = self._separator_ready()
+        stem_cache.sweep_partial(self.stem_root)
         try:
-            st = export_stems(src, self._separator, paths, time_range, progress=self._progress(rid, "audio"),
-                              overwrite=bool(p.get("overwrite")))
+            entry = stem_cache.build(self.stem_root, src, separator, progress=self._progress(rid, "audio"))
         except AudioExportError as e:
             raise RequestError(str(e)) from None
-        return {"paths": {k: str(v) for k, v in paths.items()}, "seconds": round(st.seconds, 1),
-                "speed": round(st.speed, 1), "separated": [round(x, 3) for x in st.separated],
-                "level_db": st.level_db, "sample_rate": st.sample_rate, "num_samples": st.num_samples,
-                "time_reference": st.time_reference, "timecode": src.timecode, "warning": st.warning}
+        return {**entry, "cached": False}
+
+    def cmd_remix(self, rid, p) -> dict:
+        """A new file with the clip's sound replaced: separated stems mixed with ``gains`` (dB per
+        stem, null = muted; default music off, speech +4, effects -6) inside the work range, the
+        original sound outside it. Videos keep their video stream (copied) and timecode track in
+        a .mov; audio-only sources give a .wav. ``out``: path (suffix is set from the source)."""
+        if not isinstance(p.get("out"), str) or not p["out"]:
+            raise RequestError("저장할 파일(out)을 지정하세요.")
+        proj, source = self._audio_source(p)
+        src = probe_audio(source)
+        if src is None or src.num_samples <= 0:
+            raise RequestError("이 파일에는 오디오가 없습니다.", code="no_audio")
+        # same test as `probe` (album art is no video): audio files give a WAV
+        video_info = probe(source) if self.cmd_probe(rid, {"path": str(source)})["has_video"] else None
+        out = output_suffix(video_info is not None, Path(p["out"]).expanduser().resolve())
+        if out.exists() and not p.get("overwrite"):
+            raise RequestError(f"이미 있는 파일: {out.name}", code="exists")
+        if out.parent.exists() and not out.parent.is_dir():
+            raise RequestError(f"저장 위치가 폴더가 아닙니다: {out.parent}")
+        gains = p.get("gains") or {}
+        if not isinstance(gains, dict) or any(k not in STEMS for k in gains):
+            raise RequestError(f"잘못된 음량 설정: {gains!r}")
+        try:  # cheap checks before loading the model
+            gains_linear({**DEFAULT_GAINS_DB, **gains})
+            check_not_source(out, source)
+        except AudioExportError as e:
+            raise RequestError(str(e)) from None
+        hit = stem_cache.lookup(self.stem_root, source)  # already separated: only mix
+        separator = None if hit else self._separator_ready()
+        time_range = self._audio_time_range(proj, source, src)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            st = remix(src, video_info, separator, out, {**DEFAULT_GAINS_DB, **gains}, time_range,
+                       progress=self._progress(rid, "audio"), overwrite=bool(p.get("overwrite")),
+                       stems=stem_cache.stem_paths(hit) if hit else None)
+        except AudioExportError as e:
+            raise RequestError(str(e)) from None
+        return {"out": str(st.out), "seconds": round(st.seconds, 1), "speed": round(st.speed, 1),
+                "separated": [round(x, 3) for x in st.separated], "clipped": st.clipped,
+                "has_video": video_info is not None,
+                "level_db": st.level_db or (hit or {}).get("level_db", {}), "warning": st.warning,
+                "reused": hit is not None}
 
     def cmd_render(self, rid, p) -> dict:
         """Render every object of the project. There is deliberately no way to leave one out:

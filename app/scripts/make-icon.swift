@@ -1,4 +1,4 @@
-// Renders the MantyBlur app icon: a person whose head is pixelated (mosaic), framed by yellow
+// Renders the Manty Creator Studio app icon: a person whose head is pixelated (mosaic), framed by yellow
 // tracking brackets, on the same dark tile as MantyCue (sibling app).
 // Usage: swift app/scripts/make-icon.swift <output-1024.png>
 import AppKit

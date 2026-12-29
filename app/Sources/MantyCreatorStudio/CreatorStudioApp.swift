@@ -10,7 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Finder "Open With" / `open -a MantyBlur clip.mov`. Before the engine is ready the URL is
+    /// Finder "Open With" / `open -a "Manty Creator Studio" clip.mov`. Before the engine is ready the URL is
     /// queued by the model and opened once it is.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first else { return }
@@ -29,12 +29,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct MantyBlurApp: App {
+struct CreatorStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("MantyBlur") {
+        // One window: opening files (Finder, `open -a`) goes to the app delegate instead of
+        // creating another window that would share — and restart — the same engine.
+        Window("Manty Creator Studio", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 1100, minHeight: 700)
@@ -46,7 +48,13 @@ struct MantyBlurApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("영상 열기…") { openPanel(model) }.keyboardShortcut("o")
+                Button("파일 열기…") { openPanel(model) }.keyboardShortcut("o")
+            }
+            CommandMenu("도구") {
+                ForEach(Array(AppModel.Tool.allCases.enumerated()), id: \.element) { i, t in
+                    Button(t.rawValue) { model.tool = t }
+                        .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+                }
             }
         }
     }
