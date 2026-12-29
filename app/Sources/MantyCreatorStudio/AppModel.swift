@@ -155,7 +155,10 @@ final class AppModel: ObservableObject {
     // viewer
     @Published var tool: Tool = .mosaic {
         // Frame playback and the result player live in the mosaic tool; don't keep them running unseen.
-        didSet { if tool != .mosaic { stopPlaying(); resultPlayer?.pause() } }
+        didSet {
+            if tool != .mosaic { stopPlaying(); resultPlayer?.pause() }
+            if tool != .audio { mixer.stop() }
+        }
     }
     @Published var mode: Mode = .edit
     @Published private(set) var frame = 0
@@ -307,6 +310,7 @@ final class AppModel: ObservableObject {
     /// Forget the opened video (its analysis stays cached by the engine).
     private func closeProject() {
         stopPlaying()
+        resetSound()
         project = nil
         objects = []
         draft = nil
@@ -327,6 +331,7 @@ final class AppModel: ObservableObject {
             do {
                 let p = try ProjectInfo(r)
                 let same = p.video == project?.video
+                if !same { resetSound() }
                 project = p
                 audioFile = nil
                 objects = TrackedObject.list(r["objects"])
@@ -698,7 +703,74 @@ final class AppModel: ObservableObject {
 
     // MARK: audio stems (music removal / dialogue)
 
-    @Published var remixGains = RemixGains()
+    @Published var remixGains = RemixGains() { didSet { mixer.gains = remixGains } }
+    /// The opened file's separated sound (nil: not analysed yet), played by `mixer`.
+    @Published private(set) var soundAnalysis: SoundAnalysis?
+    let mixer = SoundMixer()
+
+    /// Engine `analyze_audio` parameters: the audio file as `source`, else the open video.
+    static func analyzeParams(audioFile: URL?, onlyCached: Bool) -> [String: JSONValue] {
+        var p: [String: JSONValue] = ["only_cached": .bool(onlyCached)]
+        if let audioFile { p["source"] = .string(audioFile.path) }
+        return p
+    }
+
+    /// Load the opened file's separated sound: from the engine's cache only (`separate` false,
+    /// no job), or separating it now (a cancellable job, about a quarter of the clip's length).
+    func loadSound(separate: Bool) {
+        guard let media = mediaURL, engineReady else { return }
+        let params = Self.analyzeParams(audioFile: audioFile?.url, onlyCached: !separate)
+        let apply: (JSONValue) -> Void = { [weak self] r in
+            guard let self, self.mediaURL == media else { return }  // another file opened meanwhile
+            if r["cached"]?.bool == false && r["stems"] == nil { return }
+            do {
+                let a = try SoundAnalysis(r)
+                self.mixer.gains = self.remixGains
+                self.mixer.setMedia(video: self.project?.video, duration: self.mediaDuration)
+                self.mixer.remixRange = self.remixRange
+                try self.mixer.load(a)
+                self.soundAnalysis = a
+            } catch {
+                self.resetSound()
+                self.alertMessage = error.localizedDescription
+            }
+        }
+        if separate {
+            guard !busy, draft == nil else { return }
+            stopPlaying()
+            guard beginJob("소리 분석") else { return }
+            job?.unit = "초"
+            Task {
+                guard let r = await runJob("analyze_audio", params) else { return }
+                apply(r)
+                appendLog("소리 분석 완료: \(r["seconds"]?.double ?? 0)초 → 재생하며 음량을 조절할 수 있습니다")
+            }
+        } else {
+            guard !busy else { return }
+            Task {
+                if let r = try? await engine.call("analyze_audio", params) { apply(r) }
+            }
+        }
+    }
+
+    /// The work range and its handles in seconds (the part the export changes), nil = everywhere.
+    var remixRange: ClosedRange<Double>? {
+        guard let p = project, p.hasWorkRange else { return nil }
+        let fps = max(p.fps, 1)
+        return (Double(p.workRange.lowerBound) / fps - 0.5)...(Double(p.workRange.upperBound + 1) / fps + 0.5)
+    }
+
+    /// Length of the opened file in seconds.
+    var mediaDuration: Double {
+        if let p = project { return Double(p.numFrames) / max(p.fps, 1) }
+        return audioFile?.duration ?? 0
+    }
+
+    /// Forget the separated sound of the previous file.
+    func resetSound() {
+        soundAnalysis = nil
+        try? mixer.load(nil)
+    }
 
     /// Engine `remix` parameters: `out` (suffix chosen by the engine: .mov / .wav), the gains, and
     /// either the opened video's work range (project) or the audio file as `source`.
@@ -719,6 +791,7 @@ final class AppModel: ObservableObject {
     func remixAudio(to out: URL, retried: Bool = false) {
         guard let media = mediaURL, !busy, draft == nil else { return }
         stopPlaying()
+        mixer.stop()
         guard beginJob("소리 바꾸기") else { return }
         job?.unit = "초"
         let hasWorkRange = project?.hasWorkRange ?? false

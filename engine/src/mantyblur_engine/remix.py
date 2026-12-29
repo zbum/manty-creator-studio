@@ -20,7 +20,7 @@ from typing import Callable
 
 import numpy as np
 
-from .audio import STEMS, AudioExportError, AudioSource, Separator, export_stems, stem_paths
+from .audio import HANDLE_S, STEMS, AudioExportError, AudioSource, Separator, export_stems, stem_paths
 from .media import FFMPEG, FFPROBE, VideoInfo, timed_metadata_args
 from .render import RenderCancelled
 
@@ -118,15 +118,18 @@ def _muxer(src: AudioSource, video: VideoInfo | None, out: Path) -> list[str]:
 def remix(
     src: AudioSource,
     video: VideoInfo | None,
-    separate: Separator,
+    separate: Separator | None,
     out: Path,
     gains_db: dict[str, float | None] | None = None,
     time_range: tuple[float, float] | None = None,
     progress: Callable[[int, int], bool] | None = None,
     overwrite: bool = True,
+    stems: dict[str, Path] | None = None,
 ) -> RemixStats:
     """Write ``src`` with its sound replaced to ``out`` (.mov for a video, .wav for audio only).
-    Progress is in seconds of separated audio, then one last step for writing the file."""
+    ``stems``: full-length stems already separated (see ``stem_cache``); then nothing is
+    separated and ``separate`` is unused. Progress is in seconds of separated audio then one last
+    step for writing the file; with ``stems``, in seconds of mixed audio."""
     gains = gains_linear(gains_db or {})
     check_not_source(out, Path(src.path))
     if out.is_dir():
@@ -138,21 +141,35 @@ def remix(
     part = out.with_name(out.name + ".part")
     stats = RemixStats(out=out)
 
+    off = src.video_start - src.audio_start  # video timeline -> audio stream time
     with tempfile.TemporaryDirectory(prefix=".mb-remix-", dir=out.parent) as td:
-        paths = stem_paths(Path(td), "stem")
         steps: list[int] = [1]
+        cached = stems is not None
+        if stems is not None:
+            paths = stems
+            if time_range is None:
+                a, b = 0, n
+            else:
+                a = max(0, round((time_range[0] - HANDLE_S + off) * sr))
+                b = min(n, round((time_range[1] + HANDLE_S + off) * sr))
+            if b <= a:
+                raise AudioExportError("작업 구간에 오디오가 없습니다.")
+            stats.separated = (a / sr - off, b / sr - off)
+            steps[0] = n // sr + 1
+            stats.audio_seconds = n / sr
+        else:
+            paths = stem_paths(Path(td), "stem")
 
-        def sep_progress(done: int, total: int) -> bool:
-            steps[0] = total + 1
-            return progress(done, total + 1) if progress else True
+            def sep_progress(done: int, total: int) -> bool:
+                steps[0] = total + 1
+                return progress(done, total + 1) if progress else True
 
-        st = export_stems(src, separate, paths, time_range, progress=sep_progress)
-        stats.separated, stats.audio_seconds, stats.warning = st.separated, st.audio_seconds, st.warning
-        stats.level_db = st.level_db
-        # the separated part in samples of the source's audio stream
-        off = src.video_start - src.audio_start
-        a = max(0, round((st.separated[0] + off) * sr))
-        b = min(n, round((st.separated[1] + off) * sr))
+            st = export_stems(src, separate, paths, time_range, progress=sep_progress)
+            stats.separated, stats.audio_seconds, stats.warning = st.separated, st.audio_seconds, st.warning
+            stats.level_db = st.level_db
+            # the separated part in samples of the source's audio stream
+            a = max(0, round((st.separated[0] + off) * sr))
+            b = min(n, round((st.separated[1] + off) * sr))
         fade = max(1, round(FADE_S * sr))
 
         procs: list[subprocess.Popen] = []
@@ -172,7 +189,7 @@ def remix(
         ok = False
         try:
             orig = spawn(_decoder(Path(src.path), n, sr, original=True), stdout=subprocess.PIPE)
-            stems = {s: spawn(_decoder(paths[s], n, sr, original=False), stdout=subprocess.PIPE) for s in STEMS}
+            stem_procs = {s: spawn(_decoder(paths[s], n, sr, original=False), stdout=subprocess.PIPE) for s in STEMS}
             mux = spawn(_muxer(src, video, part), stdin=subprocess.PIPE)
             pos = 0
             while pos < n:
@@ -188,7 +205,7 @@ def remix(
                     return x
 
                 o = read(orig)
-                mix = sum(read(stems[s]) * gains[s] for s in STEMS)
+                mix = sum(read(stem_procs[s]) * gains[s] for s in STEMS)
                 w = mix_weight(np.arange(pos, pos + m), a, b, n, fade)[:, None]
                 y = (w * mix + (1.0 - w) * o).astype(np.float32)
                 over = np.abs(y) > 1.0
@@ -202,8 +219,10 @@ def remix(
                     raise AudioExportError(f"파일 저장 실패: {err(len(procs) - 1)}") from None
                 pos += m
                 # the mixing / muxing step: cancellable, shown as the last step
-                if progress and pos // BLOCK % 20 == 0 and not progress(steps[0] - 1, steps[0]):
-                    raise RenderCancelled()
+                if progress and pos // BLOCK % 20 == 0:
+                    done = min(pos // sr, steps[0] - 1) if cached else steps[0] - 1
+                    if not progress(done, steps[0]):
+                        raise RenderCancelled()
             for i, p in enumerate(procs[:-1]):
                 if p.wait() != 0:
                     raise AudioExportError(f"오디오 읽기 실패: {err(i)}")

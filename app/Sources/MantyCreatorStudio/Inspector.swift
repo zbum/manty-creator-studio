@@ -1,6 +1,8 @@
 import SwiftUI
 
-struct Sidebar: View {
+/// Right of the mosaic viewer, like an editor's inspector: the clip, the tracking model, the
+/// effect and the outputs. The people to hide are lanes in the timeline below the viewer.
+struct MosaicInspector: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
@@ -19,25 +21,6 @@ struct Sidebar: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Button("영상 열기…") { openPanel(app) }.disabled(!engineReady(app) || app.busy)
-            }
-
-            Section("가릴 인물") {
-                if app.objects.isEmpty && app.draft == nil {
-                    Text("아직 없습니다. 아래 버튼으로 추가한 뒤 화면에서 사람을 지정하세요.").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(app.objects) { o in ObjectRow(obj: o) }
-                if app.objects.contains(where: { !$0.suspects.isEmpty }) {
-                    Button { app.gotoNextSuspect() } label: { Label("다음 확인 필요 구간", systemImage: "exclamationmark.triangle") }
-                        .disabled(app.draft != nil)
-                }
-                if let d = app.draft, d.isNew {
-                    HStack {
-                        Circle().fill(Color(nsColor: ObjectPalette.nsColor(d.obj))).frame(width: 10, height: 10)
-                        Text("인물 \(d.obj) — 지정 중…").italic()
-                    }
-                }
-                Button { app.beginNewObject() } label: { Label("인물 추가", systemImage: "person.crop.rectangle.badge.plus") }
-                    .disabled(app.project == nil || app.busy || app.draft != nil)
             }
 
             Section("추적 모델") {
@@ -88,59 +71,6 @@ struct Sidebar: View {
             Section { EngineLogView() }
         }
         .listStyle(.sidebar)
-    }
-}
-
-struct ObjectRow: View {
-    @EnvironmentObject var app: AppModel
-    let obj: TrackedObject
-
-    var body: some View {
-        let n = max(app.project?.numFrames ?? 1, 1)
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Circle().fill(Color(nsColor: ObjectPalette.nsColor(obj.id))).frame(width: 10, height: 10)
-                Text("인물 \(obj.id)").bold()
-                Spacer()
-                Button("보정") { app.beginCorrection(obj.id) }
-                    .help("현재 프레임에서 이 인물을 다시 지정하고, 현재 프레임이 속한 구간을 재분석합니다")
-                    .disabled(app.busy || app.draft != nil || obj.error != nil)
-                Button(role: .destructive) { app.deleteObject(obj.id) } label: { Image(systemName: "trash") }
-                    .disabled(app.busy)
-            }
-            if let err = obj.error {
-                Text(err).font(.caption).foregroundStyle(.red)
-            } else {
-                let unInRange = obj.unanalysedInRange.reduce(0) { $0 + $1.count }
-                Text("가림 \(obj.presentFrames * 100 / n)% · 못 찾음 \(obj.lostInRange.count)구간" + (unInRange > 0 ? " · 미분석 \(unInRange)프레임" : ""))
-                    .font(.caption).foregroundStyle(unInRange > 0 ? .orange : .secondary)
-            }
-            if !obj.suspects.isEmpty {
-                Text("확인 필요 \(obj.suspects.count)구간 — 다른 사람으로 바뀌었을 수 있음").font(.caption).foregroundStyle(.orange)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(obj.suspects) { s in
-                            Button("\(s.range.lowerBound)–\(s.range.upperBound)") { app.setFrame(s.range.lowerBound) }
-                                .font(.caption2).buttonStyle(.bordered).controlSize(.mini).tint(.yellow)
-                                .help("\(s.reasonText). 클릭해서 확인: 화면 위 노란 막대에서 맞음/제외/보정")
-                        }
-                    }
-                }
-            }
-            if !obj.lostInRange.isEmpty {
-                Text("못 찾음 (회색, 효과 없음)").font(.caption2).foregroundStyle(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(obj.lostInRange, id: \.lowerBound) { r in
-                            Button("\(r.lowerBound)–\(r.upperBound)") { app.setFrame(r.lowerBound) }
-                                .font(.caption2).buttonStyle(.bordered).controlSize(.mini)
-                                .help("못 찾은 구간: 이 구간에 인물이 보이면 노출됩니다. 클릭해서 확인")
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 2)
     }
 }
 

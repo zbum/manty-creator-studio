@@ -160,3 +160,84 @@ def test_remix_refuses_source_in_other_case(tmp_path):
     assert r["event"] == "error"
     r, _ = eng.call("remix", source=str(clip))
     assert r["event"] == "error"
+
+
+@needs_ffmpeg
+def test_analyze_audio_caches_and_remix_reuses_it(tmp_path):
+    clip = _clip(tmp_path / "clip.mov", seconds=3)
+    calls = []
+
+    def counting(x):
+        calls.append(1)
+        return fake_separate(x)
+
+    eng = InProcess(tmp_path, separator=counting)
+    eng.call("open", video=str(clip))
+    r, _ = eng.call("analyze_audio", only_cached=True)
+    assert r == {"id": r["id"], "event": "result", "cached": False}
+    r, events = eng.call("analyze_audio")
+    assert r["event"] == "result" and not r["cached"], r
+    assert any(e["event"] == "progress" for e in events)
+    orig = _source_audio(clip)
+    for s, frac in FRACTIONS.items():
+        y = _audio(Path(r["stems"][s]))
+        assert len(y) == len(orig) and _snr(orig * frac, y) > 25
+    o = _audio(Path(r["original"]))
+    assert len(o) == len(orig) and _snr(orig, o) > 25  # 16-bit copy of the original
+    assert r["sample_rate"] == 48000 and r["num_samples"] == len(orig) and r["offset"] == 0
+    assert r["video_origin"] == pytest.approx(0, abs=1e-3)
+    assert not list((tmp_path / "projects" / "_sound").glob(".*"))  # no partial entry left
+
+    n = len(calls)
+    r2, _ = eng.call("analyze_audio")
+    assert r2["cached"] and r2["stems"] == r["stems"] and len(calls) == n  # no second separation
+
+    # remix only mixes: same result as separating, no model call
+    eng.call("set_range", range=[30, 59])
+    out, _ = eng.call("remix", out=str(tmp_path / "r.mov"), gains={"speech": 0.0, "effects": 0.0, "music": None},
+                      work_range=[30, 59])
+    assert out["event"] == "result" and out["reused"], out
+    assert len(calls) == n
+    assert out["separated"][0] == pytest.approx(0.5, abs=1e-3) and out["separated"][1] == pytest.approx(2.5, abs=1e-3)
+    y, sr = _audio(Path(out["out"])), 48000
+    assert _snr(orig[: int(0.4 * sr)], y[: int(0.4 * sr)]) > 25
+    inside = slice(int(0.6 * sr), int(2.4 * sr))
+    assert _snr(orig[inside] * 0.7, y[inside]) > 25
+
+    # a changed file is separated afresh
+    import os, time
+    os.utime(clip, (time.time() + 5, time.time() + 5))
+    r3, _ = eng.call("analyze_audio", source=str(clip), only_cached=True)
+    assert r3["cached"] is False
+
+
+def test_stem_cache_evicts_least_recently_used(tmp_path):
+    import os, time
+    from mantyblur_engine import stem_cache
+    root = tmp_path / "_sound"
+    for i, name in enumerate(["old", "mid", "new"]):
+        d = root / name
+        d.mkdir(parents=True)
+        (d / "speech.wav").write_bytes(b"x" * 1000)
+        (d / "meta.json").write_text("{}")
+        os.utime(d / "meta.json", (time.time() - 100 + i * 10,) * 2)
+    part = root / ".abc-partial"
+    part.mkdir()
+    assert stem_cache.evict(root, keep=root / "old", max_bytes=2100) == ["mid"]
+    assert sorted(p.name for p in root.iterdir()) == [".abc-partial", "new", "old"]
+    stem_cache.sweep_partial(root)              # recent: maybe another engine's build
+    assert part.exists()
+    stem_cache.sweep_partial(root, age_s=-1)
+    assert not part.exists()
+
+
+@needs_ffmpeg
+def test_analyze_audio_reports_video_origin(tmp_path):
+    """Video starting 0.5 s into the movie: a player must seek 0.5 s further than the engine's
+    frame timeline, and the sound sits 0.5 s before frame 0."""
+    clip = _late_audio_clip(tmp_path / "vlate.mov", -0.5)
+    eng = InProcess(tmp_path, separator=fake_separate)
+    r, _ = eng.call("analyze_audio", source=str(clip))
+    assert r["event"] == "result", r
+    assert r["video_origin"] == pytest.approx(0.5, abs=0.05)
+    assert r["offset"] == pytest.approx(-0.5, abs=0.05)

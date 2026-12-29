@@ -41,6 +41,7 @@ import numpy as np
 from .. import device as dev
 from ..audio import (CHECKPOINT, CHECKPOINT_URL, STEMS, AudioExportError, checkpoint_path, export_stems,
                      load_separator, probe_audio, stem_paths, video_frame_times)
+from .. import stem_cache
 from ..remix import DEFAULT_GAINS_DB, check_not_source, gains_linear, output_suffix, remix
 from ..effects import EffectSettings
 from ..faces import detect_faces
@@ -54,7 +55,7 @@ PROTOCOL_VERSION = 1
 DEFAULT_CKPT_DIR = Path.home() / ".cache/mantyblur/checkpoints"
 DEFAULT_PROJECTS_DIR = Path.home() / "Library/Caches/MantyBlur/projects"
 HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte",
-         "export_audio", "remix"}
+         "export_audio", "remix", "analyze_audio"}
 LIGHT = {"overlay", "status", "faces", "hello", "probe"}
 
 
@@ -123,6 +124,7 @@ class Server:
         self._cancel: set = set()   # subset of _live asked to stop
         self._shutdown = False      # stdin closed: cancel whatever runs, take nothing new
         self._heavy: queue.Queue = queue.Queue()
+        self.stem_root = Path(projects_root) / "_sound"  # separated sound per media file (stem_cache)
         self._light: queue.Queue = queue.Queue()
 
     # ------------------------------------------------------------------ plumbing
@@ -690,6 +692,35 @@ class Server:
         fps = float(proj.wi.get("fps") or 0) or float(src.frame_rate)
         return (lo / fps, (hi + 1) / fps)
 
+    def _media(self, p) -> Path:
+        """``source`` or the open project's video (whole file, no work range)."""
+        if p.get("source"):
+            return self._audio_source(p)[1]
+        return self._check_source(self._need_project(), {})
+
+    def cmd_analyze_audio(self, rid, p) -> dict:
+        """Separate the whole sound of the media (``source`` or the open video) once and keep it
+        (see ``stem_cache``) so the app can play and mix it, and ``remix`` only mixes. Returns the
+        entry: ``stems`` / ``original`` WAV paths, ``sample_rate``, ``num_samples``, ``offset``
+        (seconds of the video timeline at the files' first sample), ``cached``. With
+        ``only_cached: true`` nothing is separated: ``{"cached": false}`` when there is no entry."""
+        media = self._media(p)
+        hit = stem_cache.lookup(self.stem_root, media)
+        if hit:
+            return {**hit, "cached": True}
+        if p.get("only_cached"):
+            return {"cached": False}
+        src = probe_audio(media)
+        if src is None or src.num_samples <= 0:
+            raise RequestError("이 파일에는 오디오가 없습니다.", code="no_audio")
+        separator = self._separator_ready()
+        stem_cache.sweep_partial(self.stem_root)
+        try:
+            entry = stem_cache.build(self.stem_root, src, separator, progress=self._progress(rid, "audio"))
+        except AudioExportError as e:
+            raise RequestError(str(e)) from None
+        return {**entry, "cached": False}
+
     def cmd_remix(self, rid, p) -> dict:
         """A new file with the clip's sound replaced: separated stems mixed with ``gains`` (dB per
         stem, null = muted; default music off, speech +4, effects -6) inside the work range, the
@@ -716,17 +747,21 @@ class Server:
             check_not_source(out, source)
         except AudioExportError as e:
             raise RequestError(str(e)) from None
-        separator = self._separator_ready()
+        hit = stem_cache.lookup(self.stem_root, source)  # already separated: only mix
+        separator = None if hit else self._separator_ready()
         time_range = self._audio_time_range(proj, source, src)
         out.parent.mkdir(parents=True, exist_ok=True)
         try:
             st = remix(src, video_info, separator, out, {**DEFAULT_GAINS_DB, **gains}, time_range,
-                       progress=self._progress(rid, "audio"), overwrite=bool(p.get("overwrite")))
+                       progress=self._progress(rid, "audio"), overwrite=bool(p.get("overwrite")),
+                       stems=stem_cache.stem_paths(hit) if hit else None)
         except AudioExportError as e:
             raise RequestError(str(e)) from None
         return {"out": str(st.out), "seconds": round(st.seconds, 1), "speed": round(st.speed, 1),
                 "separated": [round(x, 3) for x in st.separated], "clipped": st.clipped,
-                "has_video": video_info is not None, "level_db": st.level_db, "warning": st.warning}
+                "has_video": video_info is not None,
+                "level_db": st.level_db or (hit or {}).get("level_db", {}), "warning": st.warning,
+                "reused": hit is not None}
 
     def cmd_render(self, rid, p) -> dict:
         """Render every object of the project. There is deliberately no way to leave one out:

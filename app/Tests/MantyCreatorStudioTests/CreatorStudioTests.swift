@@ -386,6 +386,15 @@ final class OutputConfirmationTests: XCTestCase {
         XCTAssertEqual(ra["source"], .string("/m/n.m4a"))
         XCTAssertEqual(ra["gains"], ["speech": .num(4), "effects": .null, "music": .null])
         XCTAssertNil(ra["work_range"])
+        XCTAssertEqual(AppModel.analyzeParams(audioFile: nil, onlyCached: true), ["only_cached": .bool(true)])
+        // where playback starts in the sound files: sound starting late waits, early skips
+        XCTAssertEqual(soundStart(at: 10, offset: 0, sampleRate: 48000).first, 480_000)
+        XCTAssertEqual(soundStart(at: 10, offset: -0.5, sampleRate: 48000).first, 504_000)
+        let late = soundStart(at: 0.2, offset: 0.5, sampleRate: 48000)
+        XCTAssertEqual(late.first, 0)
+        XCTAssertEqual(late.lead, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(AppModel.analyzeParams(audioFile: URL(fileURLWithPath: "/m/n.m4a"), onlyCached: false),
+                       ["only_cached": .bool(false), "source": .string("/m/n.m4a")])
         XCTAssertEqual(model.audioStemURLs(in: URL(fileURLWithPath: "/o")).map(\.lastPathComponent),
                        ["v_speech.wav", "v_effects.wav", "v_music.wav"])
 

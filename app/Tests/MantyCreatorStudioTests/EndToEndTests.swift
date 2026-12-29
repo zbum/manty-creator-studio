@@ -331,6 +331,30 @@ final class EndToEndTests: XCTestCase {
         model.openVideo(URL(fileURLWithPath: videoPath))
         try await waitUntil(600, "video opened") { model.project != nil && !model.busy }
         model.tool = .audio
+        // separate once, then play: the video follows the mixed sound
+        model.loadSound(separate: true)
+        try await waitUntil(5, "analysis started") { model.busy }
+        try await waitUntil(1800, "analysis finished") { !model.busy && model.soundAnalysis != nil }
+        let analysis = try XCTUnwrap(model.soundAnalysis)
+        XCTAssertEqual(analysis.sampleRate, 48000)
+        try await waitUntil(60, "waveforms") { model.mixer.waveforms.count == 4 }
+        model.mixer.play(from: 10)
+        try await waitUntil(5, "sound started") { model.mixer.soundPosition() != nil }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        XCTAssertTrue(model.mixer.isPlaying)
+        // the sound actually rendered vs the picture (both on the video timeline)
+        let heard = try XCTUnwrap(model.mixer.soundPosition()), seen = model.mixer.videoPosition()
+        XCTAssertEqual(heard, 12, accuracy: 0.3)  // 2 s after the sound started at 10
+        XCTAssertEqual(seen, heard, accuracy: 0.1, "video \(seen) vs sound \(heard), output latency \(model.mixer.outputLatency)")
+        // scrubbing pauses, and playing resumes where it was let go
+        model.mixer.scrub(30); model.mixer.scrub(40)
+        XCTAssertFalse(model.mixer.isPlaying)
+        model.mixer.endScrub()
+        XCTAssertTrue(model.mixer.isPlaying)
+        XCTAssertEqual(model.mixer.time, 40, accuracy: 0.05)
+        try await snapshot("0_sound_editor")
+        model.mixer.stop()
+
         let out = outDir.appendingPathComponent("clip_음악제거.mov")
         model.remixAudio(to: out)
         try await waitUntil(5, "remix started") { model.busy }

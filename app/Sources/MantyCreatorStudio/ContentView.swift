@@ -59,28 +59,64 @@ struct ContentView: View {
 }
 
 /// Auto mosaic: pick people, track, review, render or export a matte.
+/// Mosaic, laid out like an editor: the viewer (edit / result) with the inspector on its right,
+/// and the transport and one lane per person below.
 struct MosaicWorkspace: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
-        NavigationSplitView {
-            Sidebar().navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
-        } detail: {
-            VStack(spacing: 0) {
-                if app.project == nil, let audio = app.audioFile {
-                    VideoOnlyNotice(audio: audio)
-                } else if app.project == nil {
-                    EmptyState()
-                } else {
-                    Picker("", selection: $app.mode) {
-                        ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260).padding(8)
-                    .disabled(app.lastOutput == nil)
-                    if app.mode == .edit { Editor() } else { ResultView() }
+        if app.project == nil {
+            // no video yet: the inspector stays (model choice, engine log while starting)
+            HSplitView {
+                Group {
+                    if let audio = app.audioFile { VideoOnlyNotice(audio: audio) } else { EmptyState() }
                 }
+                .frame(minWidth: 400)
+                MosaicInspector().frame(minWidth: 240, idealWidth: 270, maxWidth: 320)
+            }
+        } else {
+            HSplitView {
+                VSplitView {
+                    VStack(spacing: 0) {
+                        ViewerHeader()
+                        Divider()
+                        if app.mode == .edit { Editor() } else { ResultView() }
+                    }
+                    .frame(minHeight: 240, idealHeight: 520)
+                    VStack(spacing: 0) {
+                        Transport().padding(.vertical, 6)
+                        Divider()
+                        PersonTimeline()
+                    }
+                    .frame(minHeight: 150, idealHeight: 210)
+                    .disabled(app.mode != .edit)
+                }
+                .frame(minWidth: 560)
+                MosaicInspector().frame(minWidth: 240, idealWidth: 270, maxWidth: 320)
             }
         }
+    }
+}
+
+/// Above the viewer: edit / result switch and the clip.
+struct ViewerHeader: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $app.mode) {
+                ForEach(AppModel.Mode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 220)
+            .disabled(app.lastOutput == nil)
+            .help(app.lastOutput == nil ? "렌더하면 결과를 여기서 재생해 볼 수 있습니다" : "편집 화면과 마지막 결과를 오갑니다")
+            Spacer()
+            if let p = app.project {
+                Text("\(Int(p.displaySize.width))×\(Int(p.displaySize.height)) · \(String(format: "%.2f", p.fps)) fps · \(p.timecode(app.frame))")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 }
 
@@ -201,10 +237,8 @@ struct Editor: View {
                 Text(w).font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
             }
             FrameCanvas().frame(maxWidth: .infinity, maxHeight: .infinity)
-            TrackTimeline().padding(.horizontal, 10)
-            Transport()
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
         .background(KeyHandler())
     }
 }
