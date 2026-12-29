@@ -106,58 +106,76 @@ struct ClipSummary: View {
     }
 }
 
-/// Audio: separate the clip's sound into speech / effects / music for DaVinci.
+/// Audio: replace the clip's sound (music removed, speech emphasised) in a new file; the three
+/// separated WAVs stay available for mixing in DaVinci.
 struct AudioWorkspace: View {
     @EnvironmentObject var app: AppModel
+    @State private var showStems = false
+
+    private var canRun: Bool { app.mediaURL != nil && !app.busy && app.draft == nil }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text("오디오").font(.largeTitle.bold())
-                Text("배경음악 제거(저작권 음악 회피)와 음성 강조. 클립의 소리를 로컬 AI로 음성·현장음·음악으로 나눕니다. 소리는 이 Mac 밖으로 나가지 않습니다.")
+                Text("배경음악 제거(저작권 음악 회피)와 음성 강조. 로컬 AI가 소리를 음성·현장음·음악으로 나눠 다시 섞은 새 파일을 만듭니다. 원본은 그대로이고, 소리는 이 Mac 밖으로 나가지 않습니다.")
                     .foregroundStyle(.secondary)
                 ClipSummary()
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
+                        gainRow("음성", "말소리", \.speech)
+                        gainRow("현장음", "발소리·바람·주변 소리", \.effects)
+                        gainRow("음악", "매장·거리 음악 — 저작권 음악을 피하려면 끕니다", \.music)
                         HStack {
-                            Button { audioPanel(app) } label: {
-                                Label("오디오 분리 내보내기…", systemImage: "waveform").padding(.horizontal, 6)
+                            Button("기본값") { app.remixGains = RemixGains() }
+                                .disabled(app.remixGains == RemixGains())
+                            Spacer()
+                        }
+                        Divider()
+                        HStack {
+                            Button { remixPanel(app) } label: {
+                                Label(app.project != nil ? "소리 바꾼 영상 만들기…" : "소리 바꾼 파일 만들기…",
+                                      systemImage: "waveform.badge.magnifyingglass").padding(.horizontal, 6)
                             }
                             .controlSize(.large)
-                            .disabled(app.mediaURL == nil || app.busy || app.draft != nil)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canRun || app.remixGains.allMuted)
+                            if app.remixGains.allMuted {
+                                Text("모두 끄면 무음이 됩니다 — 하나 이상 켜세요").font(.callout).foregroundStyle(.orange)
+                            }
                             Spacer()
                         }
                         if app.draft != nil {
                             HStack {
-                                Label("모자이크에서 인물을 지정하는 중입니다 — 확정하거나 취소한 뒤 분리할 수 있습니다", systemImage: "exclamationmark.circle")
+                                Label("모자이크에서 인물을 지정하는 중입니다 — 확정하거나 취소한 뒤 진행할 수 있습니다", systemImage: "exclamationmark.circle")
                                     .font(.callout).foregroundStyle(.orange)
                                 Button("모자이크로 가기") { app.tool = .mosaic }
                             }
                         }
                         Text(app.project?.hasWorkRange == true
-                             ? "사용 구간(±0.5초)만 분리하고 나머지는 무음 · 실시간의 약 4배 속도"
+                             ? "사용 구간(±0.5초)만 소리를 바꾸고 나머지는 원래 소리 그대로 · 실시간의 약 4배 속도"
                              : app.audioFile != nil
-                                ? "파일 전체를 원본과 같은 길이의 WAV 3개로 · 실시간의 약 4배 속도"
-                                : "원본과 같은 길이·타임코드의 WAV 3개 · 실시간의 약 4배 속도 · 인물 추적은 필요 없습니다")
+                                ? "파일 전체의 소리를 바꾼 새 WAV · 실시간의 약 4배 속도"
+                                : "영상은 그대로 복사(재인코딩 없음)하고 소리만 바꾼 새 .mov · 길이·타임코드는 원본과 같음 · 실시간의 약 4배 속도")
                             .font(.caption).foregroundStyle(.secondary)
-                        Divider()
-                        outputRow("_speech.wav", "음성", "말소리만. 음성 강조는 이 트랙을 키웁니다.")
-                        outputRow("_effects.wav", "현장음", "발소리·바람·주변 소리.")
-                        outputRow("_music.wav", "음악", "매장·거리 음악. 저작권 문제를 피하려면 이 트랙을 끕니다.")
                     }
                     .padding(6)
-                } label: { Label("분리", systemImage: "square.3.layers.3d") }
+                } label: { Label("소리 바꾸기", systemImage: "slider.horizontal.3") }
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 6) {
+                DisclosureGroup("고급: 다빈치에서 직접 섞기 (WAV 3개로 분리)", isExpanded: $showStems) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button { audioPanel(app) } label: { Label("오디오 분리 내보내기…", systemImage: "square.3.layers.3d") }
+                            .disabled(!canRun)
+                        Text("원본과 같은 길이·타임코드의 _speech / _effects / _music WAV를 만듭니다.")
+                            .font(.caption).foregroundStyle(.secondary)
                         step(1, "미디어 풀에 원본 클립과 WAV 3개를 가져옵니다.")
                         step(2, "모두 선택 → 오른쪽 클릭 → Auto Sync Audio → Based on Timecode.")
-                        step(3, "Fairlight 페이지에서 음악 트랙을 끄고(M), 음성은 +3~6 dB, 현장음은 −6 dB 정도로 맞춥니다.")
+                        step(3, "Fairlight 페이지에서 음악 트랙을 끄고(M), 음성·현장음 음량을 맞춥니다.")
                     }
-                    .padding(6)
+                    .padding(.top, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                } label: { Label("다빈치 리졸브에서", systemImage: "slider.horizontal.3") }
+                }
 
                 EngineLogView()
             }
@@ -167,11 +185,16 @@ struct AudioWorkspace: View {
         }
     }
 
-    private func outputRow(_ suffix: String, _ name: String, _ note: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
+    private func gainRow(_ name: String, _ note: String, _ key: WritableKeyPath<RemixGains, RemixGains.Stem>) -> some View {
+        let stem = Binding(get: { app.remixGains[keyPath: key] }, set: { app.remixGains[keyPath: key] = $0 })
+        return HStack(alignment: .center, spacing: 10) {
             Text(name).bold().frame(width: 52, alignment: .leading)
-            Text(suffix).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
-            Text(note).font(.callout)
+            Toggle(name, isOn: stem.on).toggleStyle(.switch).labelsHidden()
+            Slider(value: stem.db, in: RemixGains.range, step: 1).frame(width: 200).disabled(!stem.wrappedValue.on)
+            Text(stem.wrappedValue.on ? String(format: "%+.0f dB", stem.wrappedValue.db) : "끔")
+                .monospacedDigit().frame(width: 52, alignment: .trailing)
+                .foregroundStyle(stem.wrappedValue.on ? .primary : .secondary)
+            Text(note).font(.caption).foregroundStyle(.secondary)
         }
     }
 

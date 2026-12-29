@@ -367,6 +367,25 @@ final class OutputConfirmationTests: XCTestCase {
         XCTAssertEqual(a["source"], .string("/m/narration.m4a"))
         XCTAssertEqual(a["base"], .string("narration"))
         XCTAssertNil(a["work_range"])
+        // replacing the sound: default gains (music off, speech +4, effects -6), work range or source
+        var g = RemixGains()
+        XCTAssertEqual(g.json, ["speech": .num(4), "effects": .num(-6), "music": .null])
+        XCTAssertEqual(g.suffix, "_음악제거")
+        let r = AppModel.remixParams(out: URL(fileURLWithPath: "/o/x.mov"), media: URL(fileURLWithPath: "/a/GX01.MP4"),
+                                     workRange: 10...20, gains: g, overwrite: true)
+        XCTAssertEqual(r["out"], .string("/o/x.mov"))
+        XCTAssertEqual(r["work_range"], [.num(10), .num(20)])
+        XCTAssertNil(r["source"])
+        g.effects.on = false
+        XCTAssertEqual(g.suffix, "_음성만")
+        XCTAssertFalse(g.allMuted)
+        var silent = g; silent.speech.on = false
+        XCTAssertTrue(silent.allMuted)
+        let ra = AppModel.remixParams(out: URL(fileURLWithPath: "/o/n.wav"), media: URL(fileURLWithPath: "/m/n.m4a"),
+                                      workRange: nil, gains: g, overwrite: true)
+        XCTAssertEqual(ra["source"], .string("/m/n.m4a"))
+        XCTAssertEqual(ra["gains"], ["speech": .num(4), "effects": .null, "music": .null])
+        XCTAssertNil(ra["work_range"])
         XCTAssertEqual(model.audioStemURLs(in: URL(fileURLWithPath: "/o")).map(\.lastPathComponent),
                        ["v_speech.wav", "v_effects.wav", "v_music.wav"])
 

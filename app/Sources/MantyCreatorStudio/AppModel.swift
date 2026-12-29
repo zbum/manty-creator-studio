@@ -698,6 +698,67 @@ final class AppModel: ObservableObject {
 
     // MARK: audio stems (music removal / dialogue)
 
+    @Published var remixGains = RemixGains()
+
+    /// Engine `remix` parameters: `out` (suffix chosen by the engine: .mov / .wav), the gains, and
+    /// either the opened video's work range (project) or the audio file as `source`.
+    static func remixParams(out: URL, media: URL, workRange: ClosedRange<Int>?, gains: RemixGains,
+                            overwrite: Bool) -> [String: JSONValue] {
+        var p: [String: JSONValue] = ["out": .string(out.path), "gains": gains.json, "overwrite": .bool(overwrite)]
+        if let workRange {
+            p["work_range"] = [.num(workRange.lowerBound), .num(workRange.upperBound)]
+        } else {
+            p["source"] = .string(media.path)
+        }
+        return p
+    }
+
+    /// A new file with the clip's sound replaced (music removed, speech emphasised): the video
+    /// is copied as is, so it can replace the source in the editor. The save panel has already
+    /// asked before replacing an existing file.
+    func remixAudio(to out: URL, retried: Bool = false) {
+        guard let media = mediaURL, !busy, draft == nil else { return }
+        stopPlaying()
+        guard beginJob("소리 바꾸기") else { return }
+        job?.unit = "초"
+        let hasWorkRange = project?.hasWorkRange ?? false
+        let params = Self.remixParams(out: out, media: media, workRange: project?.workRange, gains: remixGains, overwrite: true)
+        Task {
+            do {
+                let r = try await engine.call("remix", params,
+                                              started: { [weak self] id in self?.job?.requestID = id },
+                                              progress: { [weak self] p in self?.job?.update(p) })
+                job = nil
+                let file = URL(fileURLWithPath: r["out"]?.string ?? out.path)
+                revealTargets = [file]
+                let sep = r["separated"]?.array?.compactMap(\.double) ?? []
+                let scope = hasWorkRange && sep.count == 2
+                    ? "\n사용 구간(\(formatClock(sep[0]))–\(formatClock(sep[1])), 앞뒤 0.5초 포함)만 바꾸고 나머지는 원래 소리입니다."
+                    : ""
+                appendLog("소리 바꾸기 완료: \(r["seconds"]?.double ?? 0)초 (실시간의 \(r["speed"]?.double ?? 0)배) → \(file.path)")
+                let isVideo = r["has_video"]?.bool ?? true
+                infoMessage = "소리를 바꾼 파일을 만들었습니다: \(file.lastPathComponent)\(scope)"
+                    + (r["warning"]?.string.map { "\n\n주의: \($0)" } ?? "")
+                    + (isVideo ? "\n\n영상은 원본 그대로(재인코딩 없음), 길이·타임코드도 원본과 같습니다. 다빈치에서는 원본 클립 대신 이 파일을 쓰면 됩니다." : "")
+            } catch is EngineCancelled {
+                job = nil
+                appendLog("소리 바꾸기 취소됨 (부분 파일은 삭제됨)")
+            } catch let err as EngineError where err.code == "range_changed" {
+                job = nil
+                await refreshObjects()
+                if retried {
+                    alertMessage = "소리를 바꿀 수 없습니다: \(err.message)"
+                } else {
+                    remixAudio(to: out, retried: true)
+                }
+            } catch {
+                job = nil
+                appendLog("소리 바꾸기 실패: \(error.localizedDescription)")
+                alertMessage = "소리 바꾸기 실패: \(error.localizedDescription)"
+            }
+        }
+    }
+
     static let audioStems = ["speech", "effects", "music"]
     static let audioStemNames = ["speech": "음성", "effects": "현장음", "music": "음악"]
 

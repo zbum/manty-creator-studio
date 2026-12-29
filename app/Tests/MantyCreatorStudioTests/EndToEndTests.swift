@@ -309,6 +309,42 @@ final class EndToEndTests: XCTestCase {
         model.stopEngine()
     }
 
+    /// Replacing the clip's sound in a new .mov: video copied, same length, PCM audio, timecode kept.
+    func testRemixVideo() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let videoPath = env["MANTYBLUR_E2E_VIDEO"], let projects = env["MANTYBLUR_E2E_REVIEW_PROJECTS"] else {
+            throw XCTSkip("set MANTYBLUR_E2E_VIDEO and MANTYBLUR_E2E_REVIEW_PROJECTS")
+        }
+        outDir = URL(fileURLWithPath: env["MANTYBLUR_E2E_OUT"] ?? NSTemporaryDirectory()).appendingPathComponent("mantyblur-e2e-remix")
+        try? FileManager.default.removeItem(at: outDir)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let engineDir = try XCTUnwrap(EngineClient.findEngineDir(searchingUpFrom: [URL(fileURLWithPath: #filePath)]))
+        setenv("MANTYBLUR_ENGINE_DIR", engineDir.path, 1)
+        setenv("MANTYBLUR_PROJECTS_DIR", projects, 1)
+
+        let model = AppModel()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900), styleMask: [.titled, .resizable],
+                          backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: ContentView().environmentObject(model))
+        model.startEngine()
+        try await waitUntil(60, "engine ready") { if case .ready = model.engineState { return true }; return false }
+        model.openVideo(URL(fileURLWithPath: videoPath))
+        try await waitUntil(600, "video opened") { model.project != nil && !model.busy }
+        model.tool = .audio
+        let out = outDir.appendingPathComponent("clip_음악제거.mov")
+        model.remixAudio(to: out)
+        try await waitUntil(5, "remix started") { model.busy }
+        try await snapshot("1_remix_running")
+        try await waitUntil(1800, "remix finished") { !model.busy }
+        XCTAssertNil(model.alertMessage)
+        XCTAssertTrue(try XCTUnwrap(model.infoMessage).contains("clip_음악제거.mov"))
+        XCTAssertEqual(model.revealTargets.map { $0.resolvingSymlinksInPath() }, [out.resolvingSymlinksInPath()])
+        let src = try probeAudio(URL(fileURLWithPath: videoPath)), mixed = try probeAudio(out)
+        XCTAssertEqual(mixed["sample_rate"], src["sample_rate"])
+        XCTAssertEqual(mixed["duration_ts"], src["duration_ts"])
+        model.stopEngine()
+    }
+
     /// sample_rate / duration_ts of the first audio stream and the BWF time_reference, via ffprobe.
     private func probeAudio(_ url: URL) throws -> [String: String] {
         let p = Process()

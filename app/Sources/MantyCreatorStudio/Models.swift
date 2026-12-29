@@ -1,6 +1,32 @@
 import AppKit
 import Foundation
 
+/// How the clip's sound is replaced: a gain per separated stem, or off.
+struct RemixGains: Equatable {
+    struct Stem: Equatable { var on: Bool; var db: Double }
+    var speech = Stem(on: true, db: 4)
+    var effects = Stem(on: true, db: -6)
+    var music = Stem(on: false, db: 0)
+
+    static let range: ClosedRange<Double> = -24...12
+
+    /// All stems off would leave silence: nothing worth making.
+    var allMuted: Bool { !speech.on && !effects.on && !music.on }
+
+    /// Engine `gains`: dB per stem, null = muted.
+    var json: JSONValue {
+        func v(_ s: Stem) -> JSONValue { s.on ? .num(s.db) : .null }
+        return ["speech": v(speech), "effects": v(effects), "music": v(music)]
+    }
+
+    /// Suggested output name suffix.
+    var suffix: String {
+        if !music.on && !effects.on { return "_음성만" }
+        if !music.on { return "_음악제거" }
+        return "_소리조정"
+    }
+}
+
 /// An opened audio-only file (music, narration): audio separation and subtitles work on it whole.
 struct AudioFileInfo: Equatable {
     let url: URL

@@ -144,6 +144,26 @@ struct EmptyState: View {
     if p.runModal() == .OK, let url = p.url { app.render(to: url, kind: kind) }
 }
 
+/// Where the clip with its sound replaced goes (.mov for a video, .wav for an audio file).
+@MainActor func remixPanel(_ app: AppModel) {
+    guard let media = app.mediaURL, !app.remixGains.allMuted else { return }
+    let isVideo = app.project != nil
+    let p = NSSavePanel()
+    p.allowedContentTypes = isVideo ? [.quickTimeMovie] : [.wav]
+    p.directoryURL = media.deletingLastPathComponent()
+    p.nameFieldStringValue = media.deletingPathExtension().lastPathComponent + app.remixGains.suffix + (isVideo ? ".mov" : ".wav")
+    p.message = isVideo
+        ? "영상은 그대로 복사하고 소리만 바꾼 새 파일을 저장합니다. 원본은 바뀌지 않습니다."
+        : "소리를 바꾼 새 WAV를 저장합니다. 원본은 바뀌지 않습니다."
+    if p.runModal() == .OK, let url = p.url {
+        if url.standardizedFileURL.resolvingSymlinksInPath() == media.standardizedFileURL.resolvingSymlinksInPath() {
+            app.alertMessage = "원본 파일에는 저장할 수 없습니다. 다른 이름을 고르세요."
+            return
+        }
+        app.remixAudio(to: url)
+    }
+}
+
 /// Folder for the audio stems (three WAVs named after the clip).
 @MainActor func audioPanel(_ app: AppModel) {
     guard let media = app.mediaURL else { return }
