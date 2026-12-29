@@ -34,7 +34,9 @@ struct CreatorStudioApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("Manty Creator Studio") {
+        // One window: opening files (Finder, `open -a`) goes to the app delegate instead of
+        // creating another window that would share — and restart — the same engine.
+        Window("Manty Creator Studio", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 1100, minHeight: 700)
@@ -46,7 +48,7 @@ struct CreatorStudioApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("영상 열기…") { openPanel(model) }.keyboardShortcut("o")
+                Button("파일 열기…") { openPanel(model) }.keyboardShortcut("o")
             }
             CommandMenu("도구") {
                 ForEach(Array(AppModel.Tool.allCases.enumerated()), id: \.element) { i, t in

@@ -307,3 +307,50 @@ def test_bandit_separates_a_tone_from_noise():
     y = sep(x)
     assert y.shape == (3, 2, audio.CHUNK) and np.isfinite(y).all()
     assert _db(x) - _db(x - y.sum(axis=0)) > 20
+
+
+def _audio_file(path: Path, seconds=2, cover=False):
+    """An audio-only file (``cover``: MP3-style attached picture, which is not a video)."""
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+           "-i", f"anoisesrc=color=pink:sample_rate=44100:amplitude=0.3:duration={seconds}:seed=3"]
+    if cover:
+        cmd += ["-f", "lavfi", "-i", "color=red:size=64x64:duration=1", "-map", "0:a", "-map", "1:v",
+                "-frames:v", "1", "-c:v", "mjpeg", "-disposition:v", "attached_pic"]
+    cmd += ["-ac", "2", "-c:a", "aac" if path.suffix == ".m4a" else "pcm_s16le", str(path)]
+    subprocess.run(cmd, check=True)
+    return path
+
+
+@needs_ffmpeg
+def test_server_probe_tells_video_from_audio(tmp_path):
+    eng = InProcess(tmp_path)
+    r, _ = eng.call("probe", path=str(_clip(tmp_path / "v.mov", seconds=1)))
+    assert r["has_video"] and r["has_audio"] and r["timecode"] == "01:00:00:00"
+    r, _ = eng.call("probe", path=str(_audio_file(tmp_path / "a.wav")))
+    assert not r["has_video"] and r["has_audio"] and r["sample_rate"] == 44100 and r["duration"] == pytest.approx(2, abs=0.05)
+    r, _ = eng.call("probe", path=str(_audio_file(tmp_path / "song.m4a", cover=True)))
+    assert not r["has_video"] and r["has_audio"]  # cover art is not a video
+    r, _ = eng.call("probe", path=str(_clip(tmp_path / "mute.mov", seconds=1, audio=False)))
+    assert r["has_video"] and not r["has_audio"]
+    (tmp_path / "notes.txt").write_text("hello")
+    r, _ = eng.call("probe", path=str(tmp_path / "notes.txt"))
+    assert r["event"] == "error"
+    r, _ = eng.call("probe", path=str(tmp_path / "missing.wav"))
+    assert r["event"] == "error"
+
+
+@needs_ffmpeg
+def test_server_export_audio_from_audio_file_without_project(tmp_path):
+    src = _audio_file(tmp_path / "narration.wav", seconds=2)
+    out = tmp_path / "stems"
+    eng = InProcess(tmp_path, separator=fake_separate)
+    r, _ = eng.call("export_audio", source=str(src), out_dir=str(out))
+    assert r["event"] == "result", r
+    assert {k: Path(v).name for k, v in r["paths"].items()} == {
+        "speech": "narration_speech.wav", "effects": "narration_effects.wav", "music": "narration_music.wav"}
+    assert r["sample_rate"] == 44100 and r["num_samples"] == 88200 and r["time_reference"] == 0
+    assert r["separated"] == [0.0, 2.0] and r["warning"] is None
+    speech, sr, _ = _read_wav(out / "narration_speech.wav")
+    assert sr == 44100 and len(speech) == 88200
+    r, _ = eng.call("export_audio", source=str(tmp_path / "missing.wav"), out_dir=str(out))
+    assert r["event"] == "error"

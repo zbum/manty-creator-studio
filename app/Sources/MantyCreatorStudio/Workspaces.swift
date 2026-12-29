@@ -1,18 +1,47 @@
 import SwiftUI
 
-/// Tool switcher in the window toolbar.
+/// Tool switcher in the window toolbar: the clip tools (one opened file) apart from the
+/// stand-alone ones.
 struct ToolPicker: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
-        Picker("도구", selection: $app.tool) {
-            ForEach(AppModel.Tool.allCases) { t in
-                Label(t.rawValue, systemImage: t.symbol).tag(t)
-            }
+        HStack(spacing: 14) {
+            group(AppModel.Tool.allCases.filter(\.usesClip), help: "열린 파일 하나로 작업하는 도구")
+            group(AppModel.Tool.allCases.filter { !$0.usesClip }, help: "따로 쓰는 도구")
+        }
+        .help("작업 도구 전환 (⌘1–⌘5)")
+    }
+
+    private func group(_ tools: [AppModel.Tool], help: String) -> some View {
+        Picker(help, selection: Binding<AppModel.Tool?>(get: { tools.contains(app.tool) ? app.tool : nil },
+                                                        set: { if let t = $0 { app.tool = t } })) {
+            ForEach(tools) { t in Text(t.rawValue).tag(Optional(t)) }
         }
         .pickerStyle(.segmented)
-        .labelStyle(.titleAndIcon)
-        .help("작업 도구 전환 (⌘1–⌘5)")
+        .labelsHidden()
+        .fixedSize()
+    }
+}
+
+/// The file the clip tools work on, in the toolbar.
+struct OpenedFileBadge: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let url = app.mediaURL {
+                Image(systemName: app.project != nil ? "film" : "waveform").foregroundStyle(.secondary)
+                Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 240)
+                    .help(url.path)
+            } else {
+                Text("열린 파일 없음").foregroundStyle(.secondary)
+            }
+            Button { openPanel(app) } label: { Image(systemName: "folder") }
+                .help("영상 또는 오디오 파일 열기 (⌘O)")
+                .disabled(!engineReady(app) || app.busy)
+        }
+        .opacity(app.tool.usesClip ? 1 : 0.45)
     }
 }
 
@@ -47,8 +76,15 @@ struct ClipSummary: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Image(systemName: "film").foregroundStyle(.secondary)
-            if let p = app.project {
+            Image(systemName: app.audioFile != nil ? "waveform" : "film").foregroundStyle(.secondary)
+            if let a = app.audioFile {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(a.url.lastPathComponent).bold().lineLimit(1).truncationMode(.middle)
+                    Text("오디오 파일 · \(formatDuration(a.duration)) · \(a.sampleRate) Hz · \(a.channels)채널"
+                         + (a.timecode.map { " · TC \($0)" } ?? ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let p = app.project {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(p.video.lastPathComponent).bold().lineLimit(1).truncationMode(.middle)
                     Text("\(formatDuration(Double(p.numFrames) / max(p.fps, 1))) · \(Int(p.displaySize.width))×\(Int(p.displaySize.height)) · \(String(format: "%.2f", p.fps)) fps")
@@ -59,10 +95,10 @@ struct ClipSummary: View {
                     }
                 }
             } else {
-                Text("열린 영상이 없습니다").foregroundStyle(.secondary)
+                Text("열린 파일이 없습니다 — 영상 또는 오디오 파일을 여세요").foregroundStyle(.secondary)
             }
             Spacer()
-            Button(app.project == nil ? "영상 열기…" : "다른 영상 열기…") { openPanel(app) }
+            Button(app.mediaURL == nil ? "파일 열기…" : "다른 파일 열기…") { openPanel(app) }
                 .disabled(!engineReady(app) || app.busy)
         }
         .padding(14)
@@ -89,7 +125,7 @@ struct AudioWorkspace: View {
                                 Label("오디오 분리 내보내기…", systemImage: "waveform").padding(.horizontal, 6)
                             }
                             .controlSize(.large)
-                            .disabled(app.project == nil || app.busy || app.draft != nil)
+                            .disabled(app.mediaURL == nil || app.busy || app.draft != nil)
                             Spacer()
                         }
                         if app.draft != nil {
@@ -101,7 +137,9 @@ struct AudioWorkspace: View {
                         }
                         Text(app.project?.hasWorkRange == true
                              ? "사용 구간(±0.5초)만 분리하고 나머지는 무음 · 실시간의 약 4배 속도"
-                             : "원본과 같은 길이·타임코드의 WAV 3개 · 실시간의 약 4배 속도 · 인물 추적은 필요 없습니다")
+                             : app.audioFile != nil
+                                ? "파일 전체를 원본과 같은 길이의 WAV 3개로 · 실시간의 약 4배 속도"
+                                : "원본과 같은 길이·타임코드의 WAV 3개 · 실시간의 약 4배 속도 · 인물 추적은 필요 없습니다")
                             .font(.caption).foregroundStyle(.secondary)
                         Divider()
                         outputRow("_speech.wav", "음성", "말소리만. 음성 강조는 이 트랙을 키웁니다.")

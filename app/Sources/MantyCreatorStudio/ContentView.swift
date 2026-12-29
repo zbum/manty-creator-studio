@@ -17,13 +17,14 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) { ToolPicker() }
+            ToolbarItem(placement: .primaryAction) { OpenedFileBadge() }
         }
         .navigationTitle("Manty Creator Studio")
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let p = providers.first else { return false }
             _ = p.loadObject(ofClass: URL.self) { url, _ in
                 if let url {
-                    DispatchQueue.main.async { app.openVideo(url) }
+                    DispatchQueue.main.async { app.openMedia(url) }
                 }
             }
             return true
@@ -66,7 +67,9 @@ struct MosaicWorkspace: View {
             Sidebar().navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
         } detail: {
             VStack(spacing: 0) {
-                if app.project == nil {
+                if app.project == nil, let audio = app.audioFile {
+                    VideoOnlyNotice(audio: audio)
+                } else if app.project == nil {
                     EmptyState()
                 } else {
                     Picker("", selection: $app.mode) {
@@ -81,12 +84,33 @@ struct MosaicWorkspace: View {
     }
 }
 
+/// The mosaic tool with an audio-only file open.
+struct VideoOnlyNotice: View {
+    @EnvironmentObject var app: AppModel
+    let audio: AudioFileInfo
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "waveform").font(.system(size: 48)).foregroundStyle(.secondary)
+            Text("모자이크는 영상 파일에서만 사용할 수 있습니다").font(.title3)
+            Text("지금 열린 파일(\(audio.url.lastPathComponent))은 오디오 파일입니다. 오디오·자막 도구에서 쓰거나 영상을 여세요.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            HStack {
+                Button("오디오 도구로") { app.tool = .audio }
+                Button("영상 열기…") { openPanel(app) }.disabled(!engineReady(app) || app.busy)
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct EmptyState: View {
     @EnvironmentObject var app: AppModel
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "film").font(.system(size: 48)).foregroundStyle(.secondary)
-            Text("MP4/MOV 영상을 열거나 이 창에 끌어다 놓으세요").foregroundStyle(.secondary)
+            Text("MP4/MOV 영상(또는 오디오 파일)을 열거나 이 창에 끌어다 놓으세요").foregroundStyle(.secondary)
             Button("영상 열기…") { openPanel(app) }.disabled(!engineReady(app) || app.busy)
             if case .failed(let msg) = app.engineState { Text(msg).foregroundStyle(.red).multilineTextAlignment(.center).padding() }
         }
@@ -98,9 +122,9 @@ struct EmptyState: View {
 
 @MainActor func openPanel(_ app: AppModel) {
     let p = NSOpenPanel()
-    p.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+    p.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .audio]
     p.allowsMultipleSelection = false
-    if p.runModal() == .OK, let url = p.url { app.openVideo(url) }
+    if p.runModal() == .OK, let url = p.url { app.openMedia(url) }
 }
 
 @MainActor func savePanel(_ app: AppModel, kind: AppModel.OutputKind = .video) {
@@ -122,18 +146,18 @@ struct EmptyState: View {
 
 /// Folder for the audio stems (three WAVs named after the clip).
 @MainActor func audioPanel(_ app: AppModel) {
-    guard let project = app.project else { return }
+    guard let media = app.mediaURL else { return }
     let p = NSOpenPanel()
     p.canChooseDirectories = true
     p.canChooseFiles = false
     p.canCreateDirectories = true
     p.allowsMultipleSelection = false
-    p.directoryURL = project.video.deletingLastPathComponent()
+    p.directoryURL = media.deletingLastPathComponent()
     p.prompt = "여기에 저장"
-    let base = project.video.deletingPathExtension().lastPathComponent
+    let base = media.deletingPathExtension().lastPathComponent
     var msg = "\(base)_speech.wav(음성) · _effects.wav(현장음) · _music.wav(음악)을 저장할 폴더를 고르세요. "
-        + "원본과 같은 길이에 타임코드가 기록되어 다빈치에서 타임코드로 맞출 수 있습니다."
-    if project.hasWorkRange {
+        + "원본과 같은 길이에 타임코드(없으면 0)가 기록되어 다빈치에서 원본과 맞출 수 있습니다."
+    if let project = app.project, project.hasWorkRange {
         msg += "\n사용 구간(\(project.timecode(project.workRange.lowerBound))–\(project.timecode(project.workRange.upperBound)))과 앞뒤 0.5초만 분리하고 나머지는 무음입니다."
     }
     p.message = msg

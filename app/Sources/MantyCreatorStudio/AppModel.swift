@@ -137,8 +137,11 @@ final class AppModel: ObservableObject {
     private var logSeq = 0
     private var engine = EngineClient()
 
-    // project
+    // opened file: a video (analysed project: every clip tool) or an audio-only file (audio, subtitles)
     @Published var project: ProjectInfo?
+    @Published var audioFile: AudioFileInfo?
+    /// The file the clip tools work on.
+    var mediaURL: URL? { project?.video ?? audioFile?.url }
     @Published var objects: [TrackedObject] = []
     @Published var model = "small" {
         didSet {
@@ -217,9 +220,11 @@ final class AppModel: ObservableObject {
                 let ready = try await client.start(engineDir: dir)
                 engineState = .ready(device: ready["device"]?.string ?? "?")
                 appendLog("engine ready: \(dir.path) device=\(ready["device"]?.string ?? "?")")
-                if let url = openWhenReady ?? project?.video {
+                if let url = openWhenReady {
                     openWhenReady = nil
-                    openVideo(url)  // after a restart this re-attaches the project (frames are cached)
+                    openMedia(url)
+                } else if let video = project?.video {
+                    openVideo(video)  // after a restart this re-attaches the project (frames are cached)
                 }
             } catch {
                 engineState = .failed(error.localizedDescription)
@@ -231,7 +236,7 @@ final class AppModel: ObservableObject {
 
     /// Open now if the engine is ready, otherwise as soon as it is.
     func requestOpen(_ url: URL) {
-        if engineReady { openVideo(url) } else { openWhenReady = url }
+        if engineReady { openMedia(url) } else { openWhenReady = url }
     }
 
     private static let logTime: DateFormatter = {
@@ -277,6 +282,42 @@ final class AppModel: ObservableObject {
 
     // MARK: project
 
+    /// Open a video (analysis frames, every clip tool) or an audio-only file (audio and subtitle
+    /// tools; nothing to prepare). The engine says which it is.
+    func openMedia(_ url: URL) {
+        guard engineReady, !busy else { return }
+        Task {
+            do {
+                let r = try await engine.call("probe", ["path": .string(url.path)])
+                if r["has_video"]?.bool == true {
+                    openVideo(url)
+                } else {
+                    let info = try AudioFileInfo(r)
+                    closeProject()
+                    audioFile = info
+                    if tool == .mosaic || !tool.usesClip { tool = .audio }
+                    appendLog("오디오 파일 열기: \(info.url.lastPathComponent) (\(formatDuration(info.duration)))")
+                }
+            } catch {
+                alertMessage = "열 수 없는 파일입니다: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Forget the opened video (its analysis stays cached by the engine).
+    private func closeProject() {
+        stopPlaying()
+        project = nil
+        objects = []
+        draft = nil
+        resultPlayer = nil
+        lastOutput = nil
+        mode = .edit
+        frameImage = nil
+        overlayImage = nil
+        faces = []
+    }
+
     func openVideo(_ url: URL) {
         if !tool.usesClip { tool = .mosaic }
         stopPlaying()
@@ -287,6 +328,7 @@ final class AppModel: ObservableObject {
                 let p = try ProjectInfo(r)
                 let same = p.video == project?.video
                 project = p
+                audioFile = nil
                 objects = TrackedObject.list(r["objects"])
                 draft = nil
                 if !same {
@@ -662,25 +704,33 @@ final class AppModel: ObservableObject {
     /// File name stem of the WAVs (`<stem>_speech.wav`...): the source's name, so stems of
     /// different clips never collide in an editor's media pool.
     func audioStemURLs(in dir: URL) -> [URL] {
-        guard let project else { return [] }
-        let base = project.video.deletingPathExtension().lastPathComponent
+        guard let mediaURL else { return [] }
+        let base = mediaURL.deletingPathExtension().lastPathComponent
         return Self.audioStems.map { dir.appendingPathComponent("\(base)_\($0).wav") }
     }
 
-    static func audioParams(dir: URL, video: URL, workRange: ClosedRange<Int>, overwrite: Bool) -> [String: JSONValue] {
-        ["out_dir": .string(dir.path), "base": .string(video.deletingPathExtension().lastPathComponent),
-         "work_range": [.num(workRange.lowerBound), .num(workRange.upperBound)], "overwrite": .bool(overwrite)]
+    /// `workRange`: the opened video's (engine uses its project); nil for an audio-only file,
+    /// which is sent as `source` and separated whole.
+    static func audioParams(dir: URL, video: URL, workRange: ClosedRange<Int>?, overwrite: Bool) -> [String: JSONValue] {
+        var p: [String: JSONValue] = ["out_dir": .string(dir.path), "base": .string(video.deletingPathExtension().lastPathComponent),
+                                      "overwrite": .bool(overwrite)]
+        if let workRange {
+            p["work_range"] = [.num(workRange.lowerBound), .num(workRange.upperBound)]
+        } else {
+            p["source"] = .string(video.path)
+        }
+        return p
     }
 
     /// Split the clip's sound into speech / ambience / music WAVs in `dir` (engine `export_audio`).
     /// Needs no tracked person. Existing files are replaced only after the user says so.
     func exportAudio(to dir: URL, overwrite: Bool = false, retried: Bool = false) {
-        guard let project, !busy, draft == nil else { return }
+        guard let media = mediaURL, !busy, draft == nil else { return }
         stopPlaying()
         guard beginJob("오디오 분리") else { return }
         job?.unit = "초"
-        let wr = project.workRange
-        let params = Self.audioParams(dir: dir, video: project.video, workRange: wr, overwrite: overwrite)
+        let hasWorkRange = project?.hasWorkRange ?? false
+        let params = Self.audioParams(dir: dir, video: media, workRange: project?.workRange, overwrite: overwrite)
         Task {
             do {
                 let r = try await engine.call("export_audio", params,
@@ -693,14 +743,14 @@ final class AppModel: ObservableObject {
                     r["level_db"]?[s]?.double.map { "\(Self.audioStemNames[s]!) \(String(format: "%.0f", $0)) dB" }
                 }.joined(separator: " · ")
                 let sep = r["separated"]?.array?.compactMap(\.double) ?? []
-                let scope = project.hasWorkRange && sep.count == 2
+                let scope = hasWorkRange && sep.count == 2
                     ? "\n사용 구간만 분리했습니다(\(formatClock(sep[0]))–\(formatClock(sep[1])), 앞뒤 0.5초 여유 포함). 나머지는 무음입니다."
                     : ""
                 appendLog("오디오 분리 완료: \(r["seconds"]?.double ?? 0)초 (실시간의 \(r["speed"]?.double ?? 0)배) → \(dir.path)")
                 infoMessage = "오디오를 분리했습니다: " + urls.map(\.lastPathComponent).joined(separator: ", ")
                     + "\n평균 음량: \(levels)\(scope)"
                     + (r["warning"]?.string.map { "\n\n주의: \($0)" } ?? "") + "\n\n"
-                    + "원본과 같은 길이에 타임코드가 기록된 WAV입니다. 다빈치에서 원본 클립과 함께 선택해 "
+                    + "원본과 같은 길이에 타임코드(없으면 0)가 기록된 WAV입니다. 다빈치에서 원본 클립과 함께 선택해 "
                     + "'오디오 자동 싱크 → 타임코드 기준'으로 붙인 뒤, Fairlight에서 음악 트랙을 끄고 음성·현장음 크기를 조절하세요."
             } catch is EngineCancelled {
                 job = nil

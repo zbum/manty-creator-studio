@@ -1,6 +1,26 @@
 import AppKit
 import Foundation
 
+/// An opened audio-only file (music, narration): audio separation and subtitles work on it whole.
+struct AudioFileInfo: Equatable {
+    let url: URL
+    let duration: Double
+    let sampleRate: Int
+    let channels: Int
+    let timecode: String?
+
+    init(_ r: JSONValue) throws {
+        guard r["has_audio"]?.bool == true, let path = r["path"]?.string else {
+            throw EngineError(message: "오디오가 없는 파일입니다")
+        }
+        url = URL(fileURLWithPath: path)
+        duration = r["duration"]?.double ?? 0
+        sampleRate = r["sample_rate"]?.int ?? 0
+        channels = r["channels"]?.int ?? 0
+        timecode = r["timecode"]?.string
+    }
+}
+
 struct ProjectInfo: Equatable {
     let video: URL
     let work: URL

@@ -160,6 +160,61 @@ final class ProtocolTests: XCTestCase {
 /// Swift client ↔ real Python engine (no SAM model needed: open/status/faces/overlay/errors).
 @MainActor
 final class EngineIntegrationTests: XCTestCase {
+    private func ffmpeg(_ args: [String]) throws {
+        let ff = Process()
+        ff.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ff.arguments = ["-v", "error", "-y"] + args
+        try ff.run(); ff.waitUntilExit()
+        XCTAssertEqual(ff.terminationStatus, 0)
+    }
+
+    private func waitUntil(_ seconds: Double, _ what: String, _ cond: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !cond() {
+            if Date() > end { XCTFail("timed out waiting for \(what)"); throw CancellationError() }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// One opened file for the clip tools: an audio file opens without analysis (mosaic is
+    /// not available for it), a video replaces it.
+    func testOpenAudioFileThenVideo() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mb-open-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp); unsetenv("MANTYBLUR_PROJECTS_DIR") }
+        setenv("MANTYBLUR_PROJECTS_DIR", tmp.appendingPathComponent("projects").path, 1)  // never the user's cache
+        let wav = tmp.appendingPathComponent("narration.wav"), clip = tmp.appendingPathComponent("clip.mov")
+        try ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5", "-ac", "2", wav.path])
+        try ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=1", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", clip.path])
+
+        let model = AppModel()
+        model.startEngine()
+        defer { model.stopEngine() }
+        try await waitUntil(60, "engine ready") { model.engineReady }
+
+        model.tool = .mosaic
+        model.openMedia(wav)
+        try await waitUntil(20, "audio file opened") { model.audioFile != nil }
+        XCTAssertNil(model.project)
+        XCTAssertEqual(model.mediaURL?.lastPathComponent, "narration.wav")
+        XCTAssertEqual(model.tool, .audio)  // the mosaic tool has nothing to show for audio
+        XCTAssertEqual(model.audioFile?.sampleRate, 48000)
+        XCTAssertEqual(model.audioFile?.duration ?? 0, 1.5, accuracy: 0.05)
+        XCTAssertEqual(model.audioStemURLs(in: tmp).map(\.lastPathComponent),
+                       ["narration_speech.wav", "narration_effects.wav", "narration_music.wav"])
+
+        model.openMedia(clip)
+        try await waitUntil(60, "video opened") { model.project != nil && !model.busy }
+        XCTAssertNil(model.audioFile)
+        XCTAssertEqual(model.mediaURL?.lastPathComponent, "clip.mov")
+        XCTAssertEqual(model.tool, .audio)  // a clip tool stays as it is
+
+        model.openMedia(tmp.appendingPathComponent("missing.wav"))
+        try await waitUntil(20, "error shown") { model.alertMessage != nil }
+        XCTAssertEqual(model.mediaURL?.lastPathComponent, "clip.mov")  // a failed open changes nothing
+    }
+
     func testClientTalksToRealEngine() async throws {
         let engineDir = try XCTUnwrap(EngineClient.findEngineDir(searchingUpFrom: [URL(fileURLWithPath: #filePath)]), "engine/.venv not found above the test bundle")
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mb-swift-\(UUID().uuidString)")
@@ -305,6 +360,13 @@ final class OutputConfirmationTests: XCTestCase {
         XCTAssertEqual(p["base"], .string("GX01"))
         XCTAssertEqual(p["work_range"], [.num(10), .num(20)])
         XCTAssertEqual(p["overwrite"], .bool(true))
+        XCTAssertNil(p["source"])
+        // an audio-only file: separated whole, sent as `source` (no project, no work range)
+        let a = AppModel.audioParams(dir: URL(fileURLWithPath: "/out"), video: URL(fileURLWithPath: "/m/narration.m4a"),
+                                     workRange: nil, overwrite: false)
+        XCTAssertEqual(a["source"], .string("/m/narration.m4a"))
+        XCTAssertEqual(a["base"], .string("narration"))
+        XCTAssertNil(a["work_range"])
         XCTAssertEqual(model.audioStemURLs(in: URL(fileURLWithPath: "/o")).map(\.lastPathComponent),
                        ["v_speech.wav", "v_effects.wav", "v_music.wav"])
 

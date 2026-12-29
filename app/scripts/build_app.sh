@@ -88,7 +88,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
     <key>CFBundleTypeName</key><string>Movie</string>
     <key>CFBundleTypeRole</key><string>Viewer</string>
     <key>LSHandlerRank</key><string>Alternate</string>
-    <key>LSItemContentTypes</key><array><string>public.movie</string></array>
+    <key>LSItemContentTypes</key><array><string>public.movie</string><string>public.audio</string></array>
   </dict></array>
 ${ENGINE_KEY}
 </dict>

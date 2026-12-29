@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -43,7 +44,7 @@ from ..audio import (CHECKPOINT, CHECKPOINT_URL, AudioExportError, checkpoint_pa
 from ..effects import EffectSettings
 from ..faces import detect_faces
 from ..masks import CONT_VERSION, FrameResult, MaskStore, merge_ranges, segments, subtract_range, update_continuity
-from ..media import EncodeSettings, ExtractCancelled, extract_analysis_frames, probe
+from ..media import FFPROBE, EncodeSettings, ExtractCancelled, extract_analysis_frames, probe
 from ..matte import export_matte
 from ..render import RenderCancelled, render
 from ..tracking import CancelledError, ChunkedTracker, Prompt, build_predictor, predict_frame
@@ -53,7 +54,7 @@ DEFAULT_CKPT_DIR = Path.home() / ".cache/mantyblur/checkpoints"
 DEFAULT_PROJECTS_DIR = Path.home() / "Library/Caches/MantyBlur/projects"
 HEAVY = {"open", "preview", "track", "render", "delete_object", "review", "set_range", "export_matte",
          "export_audio"}
-LIGHT = {"overlay", "status", "faces", "hello"}
+LIGHT = {"overlay", "status", "faces", "hello", "probe"}
 
 
 class RequestError(Exception):
@@ -319,6 +320,33 @@ class Server:
 
     def cmd_hello(self, rid, p) -> dict:
         return {"protocol": PROTOCOL_VERSION, "device": str(self.device)}
+
+    def cmd_probe(self, rid, p) -> dict:
+        """What a media file holds, so the app can open a video (``open``) or treat an audio-only
+        file as a sound clip (audio separation and subtitles need no analysis frames)."""
+        path = Path(p["path"]).expanduser().resolve()
+        if not path.is_file():
+            raise RequestError(f"파일이 없습니다: {path}")
+        try:
+            out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format",
+                                  str(path)], check=True, capture_output=True, text=True).stdout
+            data = json.loads(out)
+        except (subprocess.CalledProcessError, ValueError):
+            raise RequestError(f"영상·오디오 파일로 읽을 수 없습니다: {path.name}") from None
+        streams = data.get("streams", [])
+        # cover art in MP3/M4A is a one-picture "video" stream: not a video
+        has_video = any(s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
+                        for s in streams)
+        a = probe_audio(path)
+        if not has_video and a is None:
+            raise RequestError(f"영상·오디오 스트림이 없습니다: {path.name}")
+        try:
+            duration = float(data.get("format", {}).get("duration") or 0)
+        except ValueError:
+            duration = 0.0
+        return {"path": str(path), "has_video": has_video, "has_audio": a is not None, "duration": duration,
+                "sample_rate": a.sample_rate if a else None, "channels": a.channels if a else None,
+                "timecode": a.timecode if a else None}
 
     def cmd_open(self, rid, p) -> dict:
         video = Path(p["video"]).expanduser().resolve()
@@ -590,9 +618,16 @@ class Server:
 
         ``out_dir``: folder; ``base``: file name stem (default: the source's), giving
         ``<base>_speech.wav`` etc. Existing files are only replaced with ``overwrite: true``.
-        Needs no tracked person."""
-        proj = self._need_project()
-        video = self._check_source(proj, p)
+        Needs no tracked person. With ``source`` (an audio-only file, or any media path) no project
+        is needed and the whole file is separated."""
+        proj = None
+        if p.get("source"):
+            video = Path(p["source"]).expanduser().resolve()
+            if not video.is_file():
+                raise RequestError(f"파일이 없습니다: {video}")
+        else:
+            proj = self._need_project()
+            video = self._check_source(proj, p)
         out_dir = Path(p["out_dir"]).expanduser().resolve()
         base = str(p.get("base") or video.stem)
         if (not base or base in (".", "..") or any(c in base for c in "/:\x00")
@@ -606,7 +641,7 @@ class Server:
             raise RequestError("이미 있는 파일: " + ", ".join(existing), code="exists")
         src = probe_audio(video)
         if src is None or src.num_samples <= 0:
-            raise RequestError("이 영상에는 오디오가 없습니다.", code="no_audio")
+            raise RequestError("이 파일에는 오디오가 없습니다.", code="no_audio")
         if self._separator is None:
             if not checkpoint_path(self.ckpt_dir).is_file():
                 raise RequestError(
@@ -616,10 +651,9 @@ class Server:
                 self._separator = load_separator(self.ckpt_dir, self.device)
             except AudioExportError as e:
                 raise RequestError(str(e), code="model_missing") from None
-        n = proj.wi["num_frames"]
-        lo, hi = self._work_range(proj)
         time_range = None
-        if (lo, hi) != (0, n - 1):
+        n, (lo, hi) = (proj.wi["num_frames"], self._work_range(proj)) if proj else (1, (0, 0))
+        if proj and (lo, hi) != (0, n - 1):
             if probe(video).is_vfr:
                 # frame index / fps drifts on variable-rate clips: use the frames' real times
                 times = video_frame_times(video)
